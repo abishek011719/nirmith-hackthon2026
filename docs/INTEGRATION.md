@@ -20,8 +20,8 @@ Your hand gesture tracking code has been seamlessly integrated into the prosthet
   - ~20 FPS tracking rate
 
 ### 2. **esp32_code.ino** (UPDATED)
-- Added `processHandGestureCommand()` to handle serial gestures
-- Supports individual finger control via serial:
+- All gesture and servo outputs pass through `writeServoSafe()`
+- Supports canonical servo commands and legacy aliases:
   - `I,value` → Index finger
   - `M,value` → Middle finger
   - `R,value` → Ring finger
@@ -29,6 +29,7 @@ Your hand gesture tracking code has been seamlessly integrated into the prosthet
   - `O,value` → Thumb rotation
   - `W,value` → Wrist angle
 - Maintains backward compatibility with command shortcuts (G, R, T, etc.)
+- Clamps `thumb_rotate` to `90-180` before hardware writes
 - 115200 baud serial communication
 
 ### 3. **main.py** (UPDATED)
@@ -59,11 +60,12 @@ Your hand gesture tracking code has been seamlessly integrated into the prosthet
    - Wrist position
    - Thumb position relative to wrist
 3. States calculated:
-   - Index/Middle/Ring/Pinky: 0 (open) or 1 (closed)
-   - Thumb: 90 (close) or 180 (open)
+   - Thumb bend: 0-180
+   - Index/Middle/Ring/Pinky: 0 (open) or 1 (closed), converted to 0/180 in the GUI
+   - Thumb rotate: 90 or 180
    - Wrist: 0-180° (smoothed)
-4. Serial commands sent continuously:
-   "I,0\nM,1\nR,1\nK,0\nO,180\nW,90\n"
+4. The GUI sends a safe full pose:
+   "POSE,thumb,index,middle,ring,pinky,wrist,thumb_rotate,elbow"
 5. ESP32 receives and controls servos in real-time
 ```
 
@@ -82,7 +84,8 @@ Your hand gesture tracking code has been seamlessly integrated into the prosthet
     'middle': 1,
     'ring': 1,
     'pinky': 0,
-    'thumb': 180,    # 90=close, 180=open
+    'thumb_bend': 180,
+    'thumb_rotate': 90,
     'wrist': 95,     # 0-180 degrees
     'tracking': True
 }
@@ -90,12 +93,8 @@ Your hand gesture tracking code has been seamlessly integrated into the prosthet
 
 ### Serial Commands Sent
 ```
-I,0    # Index finger
-M,1    # Middle finger  
-R,1    # Ring finger
-K,0    # Pinky finger
-O,180  # Thumb rotation
-W,95   # Wrist angle
+POSE,180,0,180,180,0,95,90,90
+thumb_rotate,45  # accepted, clamped to 90 before servo write
 ```
 
 ## Performance

@@ -8,40 +8,52 @@ class WiFiCommunicator:
     def __init__(self, ip, port=8080):
         self.ip = ip
         self.port = port
-        self.sock = None
         self.connected = False
         self.lock = threading.Lock()
+        self.last_response = ""
 
     def connect(self):
-        try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(5)
-            self.sock.connect((self.ip, self.port))
+        response = self.send_command("PING", expect_response=True, mark_disconnected=False)
+        if response:
             self.connected = True
+            self.last_response = response
             return True
-        except Exception as e:
-            print(f"Connection failed: {e}")
-            return False
+        self.connected = False
+        return False
 
     def disconnect(self):
-        with self.lock:
-            if self.sock:
-                self.sock.close()
-                self.sock = None
-            self.connected = False
+        self.connected = False
 
-    def send_angles(self, angles):
-        if not self.connected:
-            return False
-        data = f"<{','.join(map(str, angles))}>\n"
+    def _send_line(self, line, expect_response=False):
         try:
             with self.lock:
-                self.sock.sendall(data.encode())
-            return True
+                with socket.create_connection((self.ip, self.port), timeout=3) as sock:
+                    sock.settimeout(3)
+                    sock.sendall(f"{line}\n".encode())
+                    if expect_response:
+                        return sock.recv(256).decode(errors="ignore").strip()
+                    return True
         except Exception as e:
-            print(f"Send failed: {e}")
-            self.connected = False
+            print(f"WiFi send failed: {e}")
             return False
+
+    def send_angles(self, angles):
+        return self.send_command(f"<{','.join(map(str, angles))}>")
+
+    def send_command(self, command, expect_response=False, mark_disconnected=True):
+        if not self.connected and mark_disconnected:
+            return False
+
+        response = self._send_line(command, expect_response=expect_response)
+        if response:
+            self.last_response = response if isinstance(response, str) else self.last_response
+            return response
+        if response is True:
+            return True
+
+        if mark_disconnected:
+            self.connected = False
+        return False
 
     def is_connected(self):
         return self.connected
@@ -85,6 +97,8 @@ class SerialCommunicator:
         try:
             with self.lock:
                 self.ser.write(f"{command}\n".encode())
+                self.ser.flush()
+                time.sleep(0.003)
             return True
         except Exception as e:
             print(f"Serial send failed: {e}")

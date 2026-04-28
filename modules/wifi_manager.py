@@ -14,7 +14,7 @@ class WiFiManager:
             ser.write(command.encode())
             response = ser.read(100).decode()
             ser.close()
-            return "Credentials saved" in response
+            return "WIFI,SAVED" in response
         except Exception as e:
             print(f"Serial error: {e}")
             return False

@@ -33,14 +33,65 @@ class HandGestureController(QThread):
         
         # State tracking
         self.prev_thumb_state = 0
+        self.pending_thumb_state = 0
+        self.pending_thumb_count = 0
         self.prev_thumb_bend = 0
         self.prev_wrist = 90
+        self.prev_finger_states = {
+            "index": 0,
+            "middle": 0,
+            "ring": 0,
+            "pinky": 0,
+        }
+        self.pending_finger_states = dict(self.prev_finger_states)
+        self.pending_finger_counts = {name: 0 for name in self.prev_finger_states}
         
         # Control zone dimensions
         self.zone_x1 = 0
         self.zone_y1 = 0
         self.zone_x2 = 0
         self.zone_y2 = 0
+
+    def _debounce_binary_state(self, name, candidate, stable_frames=2):
+        current = self.prev_finger_states[name]
+        pending = self.pending_finger_states[name]
+
+        if candidate == current:
+            self.pending_finger_states[name] = candidate
+            self.pending_finger_counts[name] = 0
+            return current
+
+        if candidate == pending:
+            self.pending_finger_counts[name] += 1
+        else:
+            self.pending_finger_states[name] = candidate
+            self.pending_finger_counts[name] = 1
+
+        if self.pending_finger_counts[name] >= stable_frames:
+            self.prev_finger_states[name] = candidate
+            self.pending_finger_states[name] = candidate
+            self.pending_finger_counts[name] = 0
+
+        return self.prev_finger_states[name]
+
+    def _debounce_thumb_state(self, candidate, stable_frames=2):
+        if candidate == self.prev_thumb_state:
+            self.pending_thumb_state = candidate
+            self.pending_thumb_count = 0
+            return self.prev_thumb_state
+
+        if candidate == self.pending_thumb_state:
+            self.pending_thumb_count += 1
+        else:
+            self.pending_thumb_state = candidate
+            self.pending_thumb_count = 1
+
+        if self.pending_thumb_count >= stable_frames:
+            self.prev_thumb_state = candidate
+            self.pending_thumb_state = candidate
+            self.pending_thumb_count = 0
+
+        return self.prev_thumb_state
 
     def run(self):
         if not MEDIAPIPE_AVAILABLE:
@@ -83,14 +134,28 @@ class HandGestureController(QThread):
 
                     if hand_size > 0.1:
                         # FINGERS
-                        index = int(self.finger_closed(lm, 8, 6))
-                        middle = int(self.finger_closed(lm, 12, 10))
-                        ring = int(self.finger_closed(lm, 16, 14))
-                        pinky = int(self.finger_closed(lm, 20, 18))
+                        index = self._debounce_binary_state(
+                            "index",
+                            int(self.finger_closed(lm, 8, 6, margin=0.025, previous=self.prev_finger_states["index"])),
+                            stable_frames=2,
+                        )
+                        middle = self._debounce_binary_state(
+                            "middle",
+                            int(self.finger_closed(lm, 12, 10, previous=self.prev_finger_states["middle"]))
+                        )
+                        ring = self._debounce_binary_state(
+                            "ring",
+                            int(self.finger_closed(lm, 16, 14, previous=self.prev_finger_states["ring"]))
+                        )
+                        pinky = self._debounce_binary_state(
+                            "pinky",
+                            int(self.finger_closed(lm, 20, 18, previous=self.prev_finger_states["pinky"]))
+                        )
 
                         # THUMB
                         thumb_bend = self.thumb_flex(lm)
-                        thumb_rot = self.thumb_rotation(lm)
+                        thumb_rot_live = self.thumb_rotation(lm)
+                        thumb_rot = 180 if thumb_rot_live else 90
 
                         # WRIST
                         wrist_angle = self.wrist_rotation(lm)
@@ -101,6 +166,7 @@ class HandGestureController(QThread):
                             'middle': middle,
                             'ring': ring,
                             'pinky': pinky,
+                            'thumb_rotate_live': thumb_rot_live,
                             'thumb_rotate': thumb_rot,
                             'wrist': wrist_angle,
                             'tracking': True
@@ -117,7 +183,7 @@ class HandGestureController(QThread):
                         cv2.putText(frame, f"Wrist:{wrist_angle}", (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
                         cv2.putText(
                             frame,
-                            f"Thumb:{thumb_bend} Rot:{thumb_rot} Wrist:{wrist_angle}",
+                            f"Thumb:{thumb_bend} RotLive:{thumb_rot_live} Rot:{thumb_rot} Wrist:{wrist_angle}",
                             (10, 120),
                             cv2.FONT_HERSHEY_SIMPLEX,
                             0.5,
@@ -155,8 +221,15 @@ class HandGestureController(QThread):
 
             self.msleep(50)  # ~20 FPS
 
-    def finger_closed(self, lm, tip, pip):
-        return lm[tip].y > lm[pip].y
+    def finger_closed(self, lm, tip, pip, margin=0.015, previous=0):
+        tip_y = lm[tip].y
+        pip_y = lm[pip].y
+
+        if tip_y > pip_y + margin:
+            return 1
+        if tip_y < pip_y - margin:
+            return 0
+        return previous
 
     def thumb_flex(self, lm):
         mcp = lm[2]
@@ -176,12 +249,18 @@ class HandGestureController(QThread):
         if joint_angle > 180:
             joint_angle = 360 - joint_angle
 
-        if joint_angle < 145:
-            state = 180
-        elif joint_angle > 160:
-            state = 0
+        # Map the thumb bend smoothly so it still responds when the pose
+        # sits between the old snap points.
+        low = 135.0
+        high = 165.0
+        if joint_angle <= low:
+            target = 180
+        elif joint_angle >= high:
+            target = 0
         else:
-            state = self.prev_thumb_bend
+            target = int(round(180 - ((joint_angle - low) * 180 / (high - low))))
+
+        state = int(self.prev_thumb_bend * 0.65 + target * 0.35)
 
         self.prev_thumb_bend = state
         return state
@@ -191,15 +270,14 @@ class HandGestureController(QThread):
         wrist = lm[0]
         dx = thumb_tip.x - wrist.x
 
-        if dx > 0.05:
-            state = 1  # OPEN
-        elif dx < -0.05:
-            state = 0  # CLOSE
+        if self.prev_thumb_state:
+            candidate = 0 if dx < 0.02 else 1
+        elif dx > 0.06:
+            candidate = 1
         else:
-            state = self.prev_thumb_state  # HOLD
+            candidate = 0
 
-        self.prev_thumb_state = state
-        return 180 if state == 1 else 90
+        return self._debounce_thumb_state(candidate, stable_frames=2)
 
     def wrist_rotation(self, lm):
         wrist = lm[0]

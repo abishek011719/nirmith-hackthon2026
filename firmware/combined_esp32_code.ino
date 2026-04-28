@@ -23,23 +23,39 @@ const int buzzer = 19;
 const int channel = 0;
 
 // Servos
-Servo indexF, middle, ringF, pinky;
-Servo wrist, thumbRotate;
+// Keep this sketch aligned with the main 8-axis app pin map.
+Servo thumb, indexF, middle, ringF, pinky;
+Servo wrist, thumbRotate, elbow;
 
-#define INDEX_PIN   27
-#define MIDDLE_PIN  26
+#define THUMB_PIN   27
+#define INDEX_PIN   32
+#define MIDDLE_PIN  14
 #define RING_PIN    12
 #define PINKY_PIN   13
-#define WRIST_PIN   25
-#define THUMB_PIN   32
+#define WRIST_PIN   26
+#define THUMB_ROTATE_PIN   33
+#define ELBOW_PIN   25
 
-int indexPos=0, middlePos=0, ringPos=0, pinkyPos=0;
-int wristPos=90, thumbPos=180;
+enum ServoId : uint8_t {
+  SERVO_THUMB = 0,
+  SERVO_INDEX,
+  SERVO_MIDDLE,
+  SERVO_RING,
+  SERVO_PINKY,
+  SERVO_WRIST,
+  SERVO_THUMB_ROTATE,
+  SERVO_ELBOW,
+  SERVO_UNKNOWN = 255
+};
+
+int thumbPos = 0, indexPos = 0, middlePos = 0, ringPos = 0, pinkyPos = 0;
+int wristPos = 90, thumbRotPos = 90, elbowPos = 90;
 
 // Control
 bool manualBuzzer = false;
 bool opencvRunning = false;
 unsigned long lastSerialTime = 0;
+String serialBuffer = "";
 
 // Timing
 unsigned long lastUpdate = 0;
@@ -54,6 +70,145 @@ unsigned long alarmStart = 0;
 unsigned long lastBeat = 0;
 bool beatOn = false;
 unsigned long beatStart = 0;
+
+String normalizeServoToken(String token) {
+  token.trim();
+  token.toLowerCase();
+  token.replace(" ", "_");
+  token.replace("-", "_");
+  return token;
+}
+
+ServoId servoIdFromToken(String token) {
+  token = normalizeServoToken(token);
+  if (token == "t" || token == "thumb") return SERVO_THUMB;
+  if (token == "i" || token == "index") return SERVO_INDEX;
+  if (token == "m" || token == "middle") return SERVO_MIDDLE;
+  if (token == "r" || token == "ring") return SERVO_RING;
+  if (token == "k" || token == "p" || token == "pinky") return SERVO_PINKY;
+  if (token == "w" || token == "wrist") return SERVO_WRIST;
+  if (
+      token == "o" ||
+      token == "thumb_rotate" ||
+      token == "thumbrotate" ||
+      token == "thumb_rotation" ||
+      token == "thumbrotation" ||
+      token == "inside_thumb" ||
+      token == "inner_thumb" ||
+      token == "thumb_inside") {
+    return SERVO_THUMB_ROTATE;
+  }
+  if (token == "e" || token == "elbow") return SERVO_ELBOW;
+  return SERVO_UNKNOWN;
+}
+
+bool isFingerServo(ServoId id) {
+  return id == SERVO_THUMB ||
+         id == SERVO_INDEX ||
+         id == SERVO_MIDDLE ||
+         id == SERVO_RING ||
+         id == SERVO_PINKY;
+}
+
+int decodeFingerValue(int rawValue) {
+  if (rawValue == 0 || rawValue == 1) {
+    return rawValue ? 180 : 0;
+  }
+  return constrain(rawValue, 0, 180);
+}
+
+const char* servoNameForId(ServoId id) {
+  switch (id) {
+    case SERVO_THUMB: return "thumb";
+    case SERVO_INDEX: return "index";
+    case SERVO_MIDDLE: return "middle";
+    case SERVO_RING: return "ring";
+    case SERVO_PINKY: return "pinky";
+    case SERVO_WRIST: return "wrist";
+    case SERVO_THUMB_ROTATE: return "thumb_rotate";
+    case SERVO_ELBOW: return "elbow";
+    default: return "unknown";
+  }
+}
+
+Servo& servoForId(ServoId id) {
+  switch (id) {
+    case SERVO_THUMB: return thumb;
+    case SERVO_INDEX: return indexF;
+    case SERVO_MIDDLE: return middle;
+    case SERVO_RING: return ringF;
+    case SERVO_PINKY: return pinky;
+    case SERVO_WRIST: return wrist;
+    case SERVO_THUMB_ROTATE: return thumbRotate;
+    case SERVO_ELBOW: return elbow;
+    default: return elbow;
+  }
+}
+
+int& servoPositionForId(ServoId id) {
+  switch (id) {
+    case SERVO_THUMB: return thumbPos;
+    case SERVO_INDEX: return indexPos;
+    case SERVO_MIDDLE: return middlePos;
+    case SERVO_RING: return ringPos;
+    case SERVO_PINKY: return pinkyPos;
+    case SERVO_WRIST: return wristPos;
+    case SERVO_THUMB_ROTATE: return thumbRotPos;
+    case SERVO_ELBOW: return elbowPos;
+    default: return elbowPos;
+  }
+}
+
+int clampAngle(ServoId id, int angle) {
+  if (id == SERVO_THUMB_ROTATE) {
+    return constrain(angle, 90, 180);
+  }
+  return constrain(angle, 0, 180);
+}
+
+int defaultDeadbandForServo(ServoId id) {
+  return 0;
+}
+
+bool writeServoSafe(ServoId id, int requested, const char* source, bool force = false) {
+  if (id == SERVO_UNKNOWN) {
+    Serial.print("source=");
+    Serial.print(source);
+    Serial.print(" servo=unknown requested=");
+    Serial.print(requested);
+    Serial.println(" error=unknown_servo");
+    return false;
+  }
+
+  int clamped = clampAngle(id, requested);
+  int& current = servoPositionForId(id);
+  if (!force && abs(clamped - current) <= defaultDeadbandForServo(id)) {
+    Serial.print("source=");
+    Serial.print(source);
+    Serial.print(" servo=");
+    Serial.print(servoNameForId(id));
+    Serial.print(" requested=");
+    Serial.print(requested);
+    Serial.print(" clamped=");
+    Serial.print(clamped);
+    Serial.println(" sent=skipped:unchanged");
+    return false;
+  }
+
+  servoForId(id).write(clamped);
+  current = clamped;
+  Serial.print("source=");
+  Serial.print(source);
+  Serial.print(" servo=");
+  Serial.print(servoNameForId(id));
+  Serial.print(" requested=");
+  Serial.print(requested);
+  Serial.print(" clamped=");
+  Serial.print(clamped);
+  Serial.print(" sent=");
+  Serial.println(clamped);
+  return true;
+}
 
 // 🔘 Button (V3)
 BLYNK_WRITE(V3) {
@@ -129,19 +284,23 @@ void setup() {
   particleSensor.setPulseAmplitudeIR(0xFF);
 
   // Servo init
+  thumb.attach(THUMB_PIN);
   indexF.attach(INDEX_PIN);
   middle.attach(MIDDLE_PIN);
   ringF.attach(RING_PIN);
   pinky.attach(PINKY_PIN);
   wrist.attach(WRIST_PIN);
-  thumbRotate.attach(THUMB_PIN);
+  thumbRotate.attach(THUMB_ROTATE_PIN);
+  elbow.attach(ELBOW_PIN);
 
-  indexF.write(0);
-  middle.write(0);
-  ringF.write(0);
-  pinky.write(0);
-  wrist.write(90);
-  thumbRotate.write(180);
+  writeServoSafe(SERVO_THUMB, 0, "startup", true);
+  writeServoSafe(SERVO_INDEX, 0, "startup", true);
+  writeServoSafe(SERVO_MIDDLE, 0, "startup", true);
+  writeServoSafe(SERVO_RING, 0, "startup", true);
+  writeServoSafe(SERVO_PINKY, 0, "startup", true);
+  writeServoSafe(SERVO_WRIST, 90, "startup", true);
+  writeServoSafe(SERVO_THUMB_ROTATE, 90, "startup", true);
+  writeServoSafe(SERVO_ELBOW, 90, "startup", true);
 
   Serial.println("System Ready...");
 }
@@ -149,32 +308,29 @@ void setup() {
 void loop() {
   Blynk.run();
 
-  // Check for OpenCV serial data
-  if (Serial.available()) {
-    opencvRunning = true;
-    lastSerialTime = millis();
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r') {
+      continue;
+    }
 
-    String data = Serial.readStringUntil('\n');
-    data.trim();
-
-    if (data.length() >= 3) {
-      char cmd = data.charAt(0);
-      int value = data.substring(2).toInt();
-
-      switch (cmd) {
-        case 'I': indexF.write(value ? 180 : 0); break;
-        case 'M': middle.write(value ? 180 : 0); break;
-        case 'R': ringF.write(value ? 180 : 0); break;
-        case 'K': pinky.write(value ? 180 : 0); break;
-        case 'O':
-          value = constrain(value, 90, 180);
-          thumbRotate.write(value);
-          break;
-        case 'W':
-          value = constrain(value, 0, 180);
-          wrist.write(value);
-          break;
+    if (c == '\n') {
+      serialBuffer.trim();
+      int commaIndex = serialBuffer.indexOf(',');
+      if (commaIndex > 0) {
+        String servoToken = serialBuffer.substring(0, commaIndex);
+        String normalizedServoToken = normalizeServoToken(servoToken);
+        ServoId id = servoIdFromToken(servoToken);
+        int requested = serialBuffer.substring(commaIndex + 1).toInt();
+        bool legacyBinaryFingerCommand = normalizedServoToken.length() == 1 && isFingerServo(id);
+        int value = legacyBinaryFingerCommand ? decodeFingerValue(requested) : requested;
+        writeServoSafe(id, value, "serial");
+        opencvRunning = true;
+        lastSerialTime = millis();
       }
+      serialBuffer = "";
+    } else {
+      serialBuffer += c;
     }
   }
 

@@ -7,12 +7,22 @@ from time import monotonic
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 # Import MediaPipe-powered modules before PyQt on this Windows setup.
-from modules.communication import SerialCommunicator, get_available_com_ports
+from modules.communication import SerialCommunicator, WiFiCommunicator, get_available_com_ports
 from modules.hand_gesture_control import (
     HandGestureController,
     MEDIAPIPE_AVAILABLE as GESTURE_MEDIAPIPE,
 )
 from modules.opencv_control import MEDIAPIPE_AVAILABLE, OpenCVController
+from modules.servo_control import (
+    AXIS_CODE_TO_SERVO,
+    DEFAULT_POSE,
+    SERVO_AXIS_CODES,
+    SERVO_DISPLAY_NAMES,
+    SERVO_LIMITS,
+    SERVO_ORDER,
+    VISION_SERVOS,
+    ServoSafetyController,
+)
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont
@@ -23,6 +33,7 @@ from PyQt5.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -36,21 +47,16 @@ from PyQt5.QtWidgets import (
 
 
 class MainWindow(QMainWindow):
-    SERIAL_AXIS_CODES = ["T", "I", "M", "R", "K", "W", "O", "E"]
+    SERIAL_AXIS_CODES = [SERVO_AXIS_CODES[servo] for servo in SERVO_ORDER]
 
     def __init__(self):
         super().__init__()
-        self.servo_names = [
-            "Thumb",
-            "Index",
-            "Middle",
-            "Ring",
-            "Pinky",
-            "Wrist",
-            "Thumb Rotate",
-            "Elbow"
-        ]
+        self.servo_ids = list(SERVO_ORDER)
+        self.servo_names = [SERVO_DISPLAY_NAMES[servo] for servo in self.servo_ids]
+        self.servo_safety = ServoSafetyController()
         self.serial_communicator = None
+        self.wifi_communicator = None
+        self.device_name = "BlackNox-Hand"
         self.opencv_controller = None
         self.gesture_controller = None
         self.metric_labels = {}
@@ -58,6 +64,8 @@ class MainWindow(QMainWindow):
         self.sliders = []
         self.last_auto_log_ts = 0.0
         self.last_gesture_log_ts = 0.0
+        self.active_motion_source = None
+        self.last_vision_states = {}
         self.health_bpm = 0
         self.health_spo2 = 0
         self.finger_present = False
@@ -70,55 +78,55 @@ class MainWindow(QMainWindow):
             {
                 "title": "Grand Opening",
                 "detail": "Open palm with a centered wrist to welcome the audience.",
-                "pose": [0, 0, 0, 0, 0, 90, 90],
+                "pose": [0, 0, 0, 0, 0, 90, 90, 90],
                 "delay_ms": 700,
             },
             {
                 "title": "Thumb Rotation Reveal",
                 "detail": "Rotate the thumb platform to show the extra servo channel.",
-                "pose": [0, 0, 0, 0, 0, 90, 170],
+                "pose": [0, 0, 0, 0, 0, 90, 170, 90],
                 "delay_ms": 700,
             },
             {
                 "title": "Power Grip",
                 "detail": "Close every finger for a confident grasp pose.",
-                "pose": [180, 180, 180, 180, 180, 95, 170],
+                "pose": [180, 180, 180, 180, 180, 95, 170, 90],
                 "delay_ms": 850,
             },
             {
                 "title": "Precision Tripod",
                 "detail": "Show thumb, index, and middle working together for precision handling.",
-                "pose": [180, 180, 180, 0, 0, 105, 160],
+                "pose": [180, 180, 180, 0, 0, 105, 160, 90],
                 "delay_ms": 800,
             },
             {
                 "title": "Point Gesture",
                 "detail": "Highlight index isolation while the thumb stays engaged.",
-                "pose": [120, 0, 180, 180, 180, 100, 150],
+                "pose": [120, 0, 180, 180, 180, 100, 150, 90],
                 "delay_ms": 750,
             },
             {
                 "title": "Wrist Sweep Left",
                 "detail": "Sweep the wrist left for a stage-style presentation motion.",
-                "pose": [0, 0, 0, 0, 0, 40, 110],
+                "pose": [0, 0, 0, 0, 0, 40, 110, 90],
                 "delay_ms": 600,
             },
             {
                 "title": "Wrist Sweep Right",
                 "detail": "Sweep the wrist right and keep the hand open to feel expressive.",
-                "pose": [0, 0, 0, 0, 0, 140, 110],
+                "pose": [0, 0, 0, 0, 0, 140, 110, 90],
                 "delay_ms": 600,
             },
             {
                 "title": "Finger Cascade",
                 "detail": "Close fingers in a staged cascade pose for a premium demo look.",
-                "pose": [0, 180, 140, 100, 60, 90, 150],
+                "pose": [0, 180, 140, 100, 60, 90, 150, 90],
                 "delay_ms": 700,
             },
             {
                 "title": "Hero Pose",
                 "detail": "Finish centered with a strong thumb-rotation showcase.",
-                "pose": [90, 35, 35, 35, 35, 90, 170],
+                "pose": [90, 35, 35, 35, 35, 90, 170, 90],
                 "delay_ms": 950,
             },
         ]
@@ -132,7 +140,7 @@ class MainWindow(QMainWindow):
         self.show_mode_timer.setSingleShot(True)
         self.show_mode_timer.timeout.connect(self.advance_show_mode)
 
-        self.setWindowTitle("BlackNox Prosthetic + Health Studio")
+        self.setWindowTitle("BlackNox Prosthetic + Health Studio - Made by Abishek M.")
         self.setGeometry(90, 60, 1280, 860)
         self.setMinimumSize(1120, 740)
         self.setFont(QFont("Bahnschrift", 10))
@@ -307,6 +315,7 @@ class MainWindow(QMainWindow):
                 padding: 18px;
             }
             QComboBox,
+            QLineEdit,
             QTextEdit {
                 background: #05030a;
                 border: 1px solid #2d1a40;
@@ -316,6 +325,7 @@ class MainWindow(QMainWindow):
                 selection-background-color: #8b5cf6;
             }
             QComboBox:focus,
+            QLineEdit:focus,
             QTextEdit:focus {
                 border: 1px solid #a855f7;
             }
@@ -496,14 +506,14 @@ class MainWindow(QMainWindow):
         left = QVBoxLayout()
         left.setSpacing(10)
 
-        eyebrow = QLabel("SERIAL-FIRST PROSTHETIC STUDIO")
+        eyebrow = QLabel("WIRELESS IOT PROSTHETIC STUDIO")
         eyebrow.setObjectName("HeroEyebrow")
         title = QLabel("Dark black and purple, tuned for live control")
         title.setObjectName("HeroTitle")
         title.setWordWrap(True)
         subtitle = QLabel(
-            "This cockpit is now built around one direct serial link. Manual sliders move the hand in real time, "
-            "command presets stay one click away, and camera modes plus health telemetry share the same hardware channel."
+            "This cockpit now supports USB setup and wireless IoT control. Manual sliders, command presets, "
+            "OpenCV, and gesture modes can drive the ESP32 over WiFi once the device is connected."
         )
         subtitle.setObjectName("HeroSubtitle")
         subtitle.setWordWrap(True)
@@ -513,8 +523,9 @@ class MainWindow(QMainWindow):
         tags_layout.addWidget(self.create_tag_pill("Serial 115200"))
         tags_layout.addWidget(self.create_tag_pill("Live Slider Control"))
         tags_layout.addWidget(self.create_tag_pill("Gesture + Vision"))
-        tags_layout.addWidget(self.create_tag_pill("7 Servo Axes"))
+        tags_layout.addWidget(self.create_tag_pill("8 Servo Axes"))
         tags_layout.addWidget(self.create_tag_pill("SpO2 + Buzzer"))
+        tags_layout.addWidget(self.create_tag_pill("Made by Abishek M."))
         tags_layout.addStretch()
 
         left.addWidget(eyebrow)
@@ -533,7 +544,7 @@ class MainWindow(QMainWindow):
         self.mode_value_label = QLabel("Standby")
         self.mode_value_label.setObjectName("ModeValue")
         self.mode_detail_label = QLabel(
-            "Connect the serial line and the studio will arm live manual control immediately."
+            "Connect serial for setup or wireless for untethered live control."
         )
         self.mode_detail_label.setObjectName("CardDescription")
         self.mode_detail_label.setWordWrap(True)
@@ -565,16 +576,19 @@ class MainWindow(QMainWindow):
         layout.setSpacing(14)
 
         self.metric_labels["serial"] = self.create_metric_card(
-            layout, "Serial Link", "Offline", "The single hardware channel for the whole app."
+            layout, "Serial Link", "Offline", "USB setup, health reports, and fallback control."
+        )
+        self.metric_labels["wifi"] = self.create_metric_card(
+            layout, "Wireless", "Offline", "IoT TCP control for manual, OpenCV, and gestures."
         )
         self.metric_labels["manual"] = self.create_metric_card(
-            layout, "Manual Live", "Idle", "Every slider writes directly to the ESP32."
+            layout, "Manual Live", "Idle", "Every slider writes through the active route."
         )
         self.metric_labels["vision"] = self.create_metric_card(
-            layout, "Vision", "Idle", "OpenCV tracking now streams over serial."
+            layout, "Vision", "Idle", "OpenCV tracking streams over WiFi or serial."
         )
         self.metric_labels["gesture"] = self.create_metric_card(
-            layout, "Gesture", "Idle", "Finger and wrist tracking over serial."
+            layout, "Gesture", "Idle", "Finger and wrist tracking over the active route."
         )
         self.metric_labels["health"] = self.create_metric_card(
             layout, "Health", "No Data", "MAX30102 and buzzer telemetry over serial."
@@ -595,7 +609,7 @@ class MainWindow(QMainWindow):
         card, layout = self.create_panel_card(
             "Transport",
             "Serial Link",
-            "Pick the active COM port and connect. Manual sliders, presets, OpenCV, and gesture control all use this one line.",
+            "Pick the USB COM port for setup, health telemetry, WiFi credentials, ESP32 renaming, and fallback control.",
         )
 
         status_row = QHBoxLayout()
@@ -629,43 +643,130 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.serial_connect_btn)
         controls.addWidget(self.serial_disconnect_btn)
 
+        wifi_setup = QFrame()
+        wifi_setup.setObjectName("SliderCard")
+        wifi_layout = QVBoxLayout(wifi_setup)
+        wifi_layout.setContentsMargins(16, 16, 16, 16)
+        wifi_layout.setSpacing(10)
+
+        wifi_title = QLabel("ESP32 WiFi Setup")
+        wifi_title.setObjectName("ServoName")
+        wifi_note = QLabel("Send network credentials once over USB serial. The ESP32 saves them and uses them after reboot.")
+        wifi_note.setObjectName("CardDescription")
+        wifi_note.setWordWrap(True)
+
+        wifi_fields = QHBoxLayout()
+        wifi_fields.setSpacing(10)
+        self.wifi_ssid_input = QLineEdit()
+        self.wifi_ssid_input.setPlaceholderText("WiFi SSID")
+        self.wifi_password_input = QLineEdit()
+        self.wifi_password_input.setPlaceholderText("WiFi password")
+        self.wifi_password_input.setEchoMode(QLineEdit.Password)
+        wifi_fields.addWidget(self.wifi_ssid_input, 1)
+        wifi_fields.addWidget(self.wifi_password_input, 1)
+
+        device_fields = QHBoxLayout()
+        device_fields.setSpacing(10)
+        self.device_name_input = QLineEdit()
+        self.device_name_input.setPlaceholderText("ESP32 device name")
+        self.device_name_input.setText(self.device_name)
+        self.device_rename_btn = QPushButton("Rename ESP32")
+        self.style_button(self.device_rename_btn, "ghost")
+        self.device_rename_btn.clicked.connect(self.rename_esp32)
+        device_fields.addWidget(self.device_name_input, 1)
+        device_fields.addWidget(self.device_rename_btn)
+
+        wifi_actions = QHBoxLayout()
+        wifi_actions.setSpacing(10)
+        self.wifi_save_btn = QPushButton("Save WiFi To ESP32")
+        self.style_button(self.wifi_save_btn, "primary")
+        self.wifi_save_btn.clicked.connect(self.save_wifi_credentials)
+        self.wifi_reboot_btn = QPushButton("Reboot ESP32")
+        self.style_button(self.wifi_reboot_btn, "ghost")
+        self.wifi_reboot_btn.clicked.connect(self.reboot_esp32)
+        self.wifi_disable_btn = QPushButton("Disable WiFi")
+        self.style_button(self.wifi_disable_btn, "danger")
+        self.wifi_disable_btn.clicked.connect(self.disable_esp32_wifi)
+        self.wifi_feedback_label = QLabel("Connect serial first, then save the network.")
+        self.wifi_feedback_label.setObjectName("CardDescription")
+        self.wifi_feedback_label.setWordWrap(True)
+        wifi_actions.addWidget(self.wifi_save_btn)
+        wifi_actions.addWidget(self.wifi_reboot_btn)
+        wifi_actions.addWidget(self.wifi_disable_btn)
+        wifi_actions.addStretch()
+
+        wifi_layout.addWidget(wifi_title)
+        wifi_layout.addWidget(wifi_note)
+        wifi_layout.addLayout(wifi_fields)
+        wifi_layout.addLayout(device_fields)
+        wifi_layout.addLayout(wifi_actions)
+        wifi_layout.addWidget(self.wifi_feedback_label)
+
         layout.addLayout(status_row)
         layout.addLayout(port_row)
         layout.addLayout(controls)
+        layout.addWidget(wifi_setup)
         return card
 
     def build_studio_card(self):
         card, layout = self.create_panel_card(
             "Workflow",
-            "Serial Live Notes",
-            "Manual control no longer waits for a send button. If you drag a slider while serial is connected, the servo moves immediately.",
+            "Wireless IoT Control",
+            "Serial is the primary control path. WiFi TCP remains available for untethered demos after setup.",
         )
 
-        bullets = QLabel(
-            "Studio behavior now:\n"
-            "- Manual sliders stream direct serial axis commands\n"
-            "- OpenCV tracking uses serial instead of WiFi\n"
-            "- Gesture control stays on serial\n"
-            "- SpO2 and BPM reports come back on the same port\n"
-            "- The visual language is black with purple accents"
-        )
-        bullets.setObjectName("CardDescription")
-        bullets.setWordWrap(True)
-
-        self.manual_live_status_label = QLabel("Live slider control activates as soon as the serial link comes online.")
+        self.wireless_status_label = self.create_status_pill("Offline", "disconnected")
+        self.manual_live_status_label = QLabel("Control route is waiting for serial or wireless connection.")
         self.manual_live_status_label.setObjectName("TelemetryValue")
         self.manual_live_status_label.setWordWrap(True)
 
+        wireless_fields = QHBoxLayout()
+        wireless_fields.setSpacing(10)
+        self.wifi_ip_input = QLineEdit()
+        self.wifi_ip_input.setPlaceholderText("ESP32 IP address")
+        self.wifi_port_input = QLineEdit()
+        self.wifi_port_input.setPlaceholderText("Port")
+        self.wifi_port_input.setText("8080")
+        self.wifi_port_input.setMaximumWidth(110)
+        wireless_fields.addWidget(self.wifi_ip_input, 1)
+        wireless_fields.addWidget(self.wifi_port_input)
+
+        route_row = QHBoxLayout()
+        route_row.setSpacing(10)
+        self.control_route_combo = QComboBox()
+        self.control_route_combo.addItems(["Auto", "Wireless", "Serial"])
+        self.control_route_combo.currentTextChanged.connect(lambda _: self.update_dashboard())
+        self.wifi_connect_btn = QPushButton("Connect Wireless")
+        self.style_button(self.wifi_connect_btn, "primary")
+        self.wifi_connect_btn.clicked.connect(self.connect_wireless)
+        self.wifi_disconnect_btn = QPushButton("Disconnect Wireless")
+        self.style_button(self.wifi_disconnect_btn, "ghost")
+        self.wifi_disconnect_btn.clicked.connect(self.disconnect_wireless)
+        route_row.addWidget(self.control_route_combo)
+        route_row.addWidget(self.wifi_connect_btn)
+        route_row.addWidget(self.wifi_disconnect_btn)
+
+        self.wifi_control_feedback_label = QLabel("Use the IP printed by the ESP32 after it connects to WiFi.")
+        self.wifi_control_feedback_label.setObjectName("CardDescription")
+        self.wifi_control_feedback_label.setWordWrap(True)
+
+        self.credit_label = QLabel("Software made by Abishek M.")
+        self.credit_label.setObjectName("TelemetryCaption")
+
+        layout.addWidget(self.wireless_status_label)
         layout.addWidget(self.manual_live_status_label)
-        layout.addWidget(bullets)
+        layout.addLayout(wireless_fields)
+        layout.addLayout(route_row)
+        layout.addWidget(self.wifi_control_feedback_label)
         layout.addStretch()
+        layout.addWidget(self.credit_label)
         return card
 
     def build_tabs_panel(self):
         card, layout = self.create_panel_card(
             "Control",
             "Operation Deck",
-            "Everything below is tuned for serial-first prosthetic testing.",
+            "Everything below can use wireless IoT control when connected, with serial as setup and fallback.",
         )
 
         self.tabs = QTabWidget()
@@ -684,7 +785,8 @@ class MainWindow(QMainWindow):
         layout.setSpacing(14)
 
         intro = QLabel(
-            "Drag any slider and the matching servo command is written instantly over serial. No separate send step."
+            "Move a slider to stream the matching safe servo command over the active route. "
+            "Release commits the final value."
         )
         intro.setObjectName("CardDescription")
         intro.setWordWrap(True)
@@ -700,7 +802,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.manual_pose_label)
         layout.addWidget(self.manual_axis_feedback_label)
 
-        for index, name in enumerate(self.servo_names):
+        for index, servo_id in enumerate(self.servo_ids):
+            name = SERVO_DISPLAY_NAMES[servo_id]
+            axis_code = SERVO_AXIS_CODES[servo_id]
+            low, high = SERVO_LIMITS[servo_id]
+            default_value = DEFAULT_POSE[servo_id]
+
             slider_card = QFrame()
             slider_card.setObjectName("SliderCard")
             slider_layout = QHBoxLayout(slider_card)
@@ -711,22 +818,16 @@ class MainWindow(QMainWindow):
             label_column.setSpacing(2)
             name_label = QLabel(name)
             name_label.setObjectName("ServoName")
-            meta_label = QLabel(f"Axis {self.SERIAL_AXIS_CODES[index]} | Range 0-180 degrees")
+            meta_label = QLabel(f"Axis {axis_code} | Range {low}-{high} degrees")
             meta_label.setObjectName("ServoMeta")
             label_column.addWidget(name_label)
             label_column.addWidget(meta_label)
 
             slider = QSlider(Qt.Horizontal)
-            slider.setRange(0, 180)
-            if name == "Thumb Rotate":
-                slider.setRange(90, 180)
-                meta_label.setText("Range 90-180 degrees")
-            if name in ["Thumb", "Index", "Middle", "Ring", "Pinky"]:
-                slider.setValue(0)
-            else:
-                slider.setValue(90)
+            slider.setRange(low, high)
+            slider.setValue(default_value)
 
-            value_label = QLabel("90 deg")
+            value_label = QLabel(f"{slider.value()} deg")
             value_label.setObjectName("ServoValue")
             value_label.setAlignment(Qt.AlignCenter)
             value_label.setMinimumWidth(88)
@@ -734,20 +835,25 @@ class MainWindow(QMainWindow):
             slider.valueChanged.connect(
                 lambda value, idx=index, lbl=value_label: self.update_slider_display(idx, value, lbl)
             )
+            slider.sliderMoved.connect(
+                lambda value, idx=index: self.handle_slider_live_move(idx, value)
+            )
             slider.sliderReleased.connect(
                 lambda idx=index: self.handle_slider_release(idx)
             )
 
             presets = QHBoxLayout()
             presets.setSpacing(8)
-            if name == "Thumb Rotate":
+            if servo_id == "thumb_rotate":
                 preset_angles = [("90", 90), ("135", 135), ("180", 180)]
             else:
                 preset_angles = [("0", 0), ("90", 90), ("180", 180)]
             for text, angle in preset_angles:
                 preset_btn = QPushButton(text)
                 self.style_button(preset_btn, "ghost", compact=True)
-                preset_btn.clicked.connect(lambda _, slider_ref=slider, target=angle: slider_ref.setValue(target))
+                preset_btn.clicked.connect(
+                    lambda _, slider_ref=slider, idx=index, target=angle: self.set_slider_preset(slider_ref, idx, target)
+                )
                 presets.addWidget(preset_btn)
 
             value_column = QVBoxLayout()
@@ -786,7 +892,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(6, 10, 6, 6)
         layout.setSpacing(14)
 
-        self.command_feedback_label = QLabel("Command presets write directly to the serial line.")
+        self.command_feedback_label = QLabel("Command presets write through the active control route.")
         self.command_feedback_label.setObjectName("TelemetryValue")
         self.command_feedback_label.setWordWrap(True)
         layout.addWidget(self.command_feedback_label)
@@ -842,13 +948,13 @@ class MainWindow(QMainWindow):
         layout.setSpacing(16)
 
         self.camera_label = self.create_camera_surface(
-            "Vision feed is idle.\nConnect serial and start tracking to stream angles over the hardware line."
+            "Vision feed is idle.\nConnect wireless or serial and start tracking to stream angles to the ESP32."
         )
 
         side_card, side_layout = self.create_panel_card(
             "Tracking",
-            "OpenCV Over Serial",
-            "This mode converts a detected hand into a seven-axis pose and streams it over serial instead of WiFi.",
+            "OpenCV Binary Control",
+            "This mode converts detected hand landmarks into 0/1 finger states plus binary thumb_rotate inside motion; normal thumb, wrist, and elbow stay alone.",
         )
 
         self.opencv_status_pill = self.create_status_pill("Idle", "warning")
@@ -866,7 +972,7 @@ class MainWindow(QMainWindow):
 
         notes = QLabel(
             "Requirements:\n"
-            "- Serial must be connected\n"
+            "- Wireless or serial control must be connected\n"
             "- Only one camera mode runs at a time\n"
             "- MediaPipe support is required"
         )
@@ -888,7 +994,7 @@ class MainWindow(QMainWindow):
             self.stop_opencv_btn.setEnabled(False)
             self.set_camera_placeholder(
                 self.camera_label,
-                "MediaPipe is unavailable.\nUse Python 3.7-3.11 with the required dependencies.",
+                "MediaPipe is unavailable.\nInstall the required dependencies before using camera control.",
             )
 
         return tab
@@ -900,13 +1006,13 @@ class MainWindow(QMainWindow):
         layout.setSpacing(16)
 
         self.gesture_camera_label = self.create_camera_surface(
-            "Gesture feed is idle.\nConnect serial and start hand tracking to drive fingers and wrist."
+            "Gesture feed is idle.\nConnect wireless or serial and start hand tracking to drive fingers and wrist."
         )
 
         side_card, side_layout = self.create_panel_card(
             "Tracking",
             "Gesture Pilot",
-            "Track finger states and wrist rotation inside the control zone, then stream them directly over serial.",
+            "Track finger states and wrist rotation inside the control zone, then stream them over the active control route.",
         )
 
         self.gesture_status_pill = self.create_status_pill("Idle", "warning")
@@ -924,7 +1030,7 @@ class MainWindow(QMainWindow):
 
         notes = QLabel(
             "Gesture rules:\n"
-            "- Connect serial first\n"
+            "- Connect wireless or serial first\n"
             "- Keep your hand inside the yellow frame\n"
             "- Finger states are binary and wrist is 0-180 degrees"
         )
@@ -1030,10 +1136,13 @@ class MainWindow(QMainWindow):
         telemetry_layout.addLayout(buzzer_row)
 
         notes = QLabel(
-            "Serial axis commands:\n"
-            "- T Thumb, I Index, M Middle, R Ring, K Pinky\n"
-            "- W Wrist, O Thumb Rotate, E Elbow\n"
+            "Control backend:\n"
+            "- Primary servo commands: thumb,value ... thumb_rotate,value ... elbow,value\n"
+            "- Legacy axis aliases still work: T, I, M, R, K, W, O, E\n"
+            "- Wireless pose packets: <T,I,M,R,K,W,O,E>\n"
             "- Presets: G, R, T, ER, EH, EF, WR, WH, WF, TO, TC\n"
+            "- thumb_rotate is always clamped to 90-180 degrees\n"
+            "- Device name: NAME:your_device_name\n"
             "- Health monitor: HEALTH,1 start | HEALTH,0 stop | HEALTH? once\n"
             "- Health reports: REPORT,bpm,spo2 | Buzzer: BZ,1 or BZ,0"
         )
@@ -1215,6 +1324,65 @@ class MainWindow(QMainWindow):
                 "Buzzer auto mode enabled." if self.buzzer_enabled else "Buzzer muted."
             )
 
+    def is_serial_live(self):
+        return bool(self.serial_communicator and self.serial_communicator.is_connected())
+
+    def is_wireless_live(self):
+        return bool(self.wifi_communicator and self.wifi_communicator.is_connected())
+
+    def get_requested_control_route(self):
+        selected = self.control_route_combo.currentText() if hasattr(self, "control_route_combo") else "Auto"
+
+        if selected == "Wireless":
+            return "wifi"
+        if selected == "Serial":
+            return "serial"
+        return None
+
+    def resolve_control_route(self, preferred_route=None):
+        serial_live = self.is_serial_live()
+        wireless_live = self.is_wireless_live()
+
+        if preferred_route == "wifi":
+            if wireless_live:
+                return "wifi"
+            if serial_live:
+                return "serial"
+            return None
+
+        if preferred_route == "serial":
+            if serial_live:
+                return "serial"
+            if wireless_live:
+                return "wifi"
+            return None
+
+        if serial_live:
+            return "serial"
+        if wireless_live:
+            return "wifi"
+        return None
+
+    def get_active_control_route(self):
+        return self.resolve_control_route(self.get_requested_control_route())
+
+    def get_active_route_label(self):
+        route = self.get_active_control_route()
+        return self.get_route_label(route)
+
+    def get_route_label(self, route):
+        if route == "wifi":
+            return "Wireless TCP"
+        if route == "serial":
+            return "USB Serial"
+        return "No Control Link"
+
+    def get_current_manual_pose(self):
+        if not self.sliders:
+            return self.servo_safety.default_pose_list()
+        _, clamped = self.servo_safety.normalize_pose([slider.value() for slider in self.sliders])
+        return clamped
+
     def process_serial_messages(self):
         if not self.serial_communicator or not self.serial_communicator.is_connected():
             return
@@ -1255,6 +1423,76 @@ class MainWindow(QMainWindow):
                 "Buzzer auto mode enabled." if enabled else "Buzzer muted."
             )
             self.update_dashboard()
+            return
+
+        if line.startswith("WIFI,"):
+            parts = line.split(",", 2)
+            state = parts[1].strip().upper() if len(parts) > 1 else ""
+            ssid = parts[2].strip() if len(parts) > 2 else ""
+            if state == "SAVED":
+                message = f"WiFi saved for {ssid}. Reboot ESP32 to connect." if ssid else "WiFi credentials saved. Reboot ESP32 to connect."
+                self.wifi_feedback_label.setText(message)
+                self.add_log(message, "success")
+            elif state == "MISSING":
+                self.wifi_feedback_label.setText("WiFi SSID was missing. Enter a network name and try again.")
+                self.add_log("ESP32 rejected WiFi setup because SSID was missing.", "error")
+            elif state == "ERROR":
+                self.wifi_feedback_label.setText("ESP32 could not save WiFi credentials.")
+                self.add_log("ESP32 could not save WiFi credentials.", "error")
+            elif state in {"OFF", "DISABLED"}:
+                message = "ESP32 WiFi auto-connect is disabled. Serial-only mode is active."
+                self.wifi_feedback_label.setText(message)
+                self.wifi_control_feedback_label.setText(message)
+                self.serial_helper_label.setText(message)
+                self.add_log(message, "warning")
+            elif state in {"FAILED", "TIMEOUT"}:
+                message = "ESP32 WiFi connection timed out. Serial-only mode is active."
+                self.wifi_feedback_label.setText(message)
+                self.wifi_control_feedback_label.setText(message)
+                self.serial_helper_label.setText(message)
+                self.add_log(message, "warning")
+            else:
+                self.wifi_feedback_label.setText(f"ESP32 WiFi response: {line}")
+                self.add_log(f"ESP32 WiFi response: {line}", "info")
+            return
+
+        if line.startswith("NAME,"):
+            parts = line.split(",", 2)
+            state = parts[1].strip().upper() if len(parts) > 1 else ""
+            name = parts[2].strip() if len(parts) > 2 else ""
+            if state == "SAVED" and name:
+                self.device_name = name
+                self.device_name_input.setText(name)
+                message = f"ESP32 renamed to {name}. Reboot ESP32 to apply the hostname."
+                self.wifi_feedback_label.setText(message)
+                self.add_log(message, "success")
+            elif state == "MISSING":
+                self.wifi_feedback_label.setText("Enter a device name before renaming the ESP32.")
+                self.add_log("ESP32 rename failed because the name was missing.", "error")
+            else:
+                self.wifi_feedback_label.setText(f"ESP32 rename response: {line}")
+                self.add_log(f"ESP32 rename response: {line}", "info")
+            return
+
+        if line.startswith("IP Address:"):
+            ip_address = line.split(":", 1)[1].strip()
+            if ip_address and hasattr(self, "wifi_ip_input"):
+                self.wifi_ip_input.setText(ip_address)
+                self.wifi_control_feedback_label.setText(f"ESP32 reported IP {ip_address}.")
+            self.add_log(f"ESP32: {line}", "info")
+            return
+
+        if line.startswith("Device name:"):
+            name = line.split(":", 1)[1].strip()
+            if name:
+                self.device_name = name
+                self.device_name_input.setText(name)
+            self.add_log(f"ESP32: {line}", "info")
+            return
+
+        if line.startswith("REBOOT"):
+            self.wifi_feedback_label.setText("ESP32 is rebooting. Reconnect serial after it comes back online.")
+            self.add_log("ESP32 reboot requested.", "warning")
             return
 
         if line:
@@ -1339,57 +1577,115 @@ class MainWindow(QMainWindow):
         self.update_dashboard()
 
     def update_manual_pose_preview(self):
-        pose = ", ".join(str(slider.value()) for slider in self.sliders) if self.sliders else ""
+        pose_values = self.get_current_manual_pose() if self.sliders else []
+        pose = ", ".join(str(value) for value in pose_values)
         self.manual_pose_label.setText(f"Pose vector: [{pose}]")
 
     def update_slider_display(self, index, value, label):
         if index >= len(self.slider_value_labels):
             return
 
-        servo_name = self.servo_names[index]
-        axis_code = self.SERIAL_AXIS_CODES[index]
-        label.setText(f"{value} deg")
+        servo_id = self.servo_ids[index]
+        servo_name = SERVO_DISPLAY_NAMES[servo_id]
+        axis_code = SERVO_AXIS_CODES[servo_id]
+        clamped = self.servo_safety.prepare_servo_command(
+            servo_id,
+            value,
+            source="slider_preview",
+            force=True,
+        ).clamped
+        label.setText(f"{clamped} deg")
         self.update_manual_pose_preview()
         self.latest_pose_value.setText(
-            f"Manual live pose: [{', '.join(str(slider.value()) for slider in self.sliders)}]"
+            f"Manual live pose: [{', '.join(str(value) for value in self.get_current_manual_pose())}]"
         )
         self.manual_axis_feedback_label.setText(
-            f"{servo_name} on axis {axis_code} is staged at {value} degrees."
+            f"{servo_name} on axis {axis_code} is staged at {clamped} degrees."
         )
         self.safety_state_value.setText("Safety state normal.")
+
+    def set_slider_preset(self, slider, index, target):
+        servo_id = self.servo_ids[index]
+        target = self.servo_safety.prepare_servo_command(
+            servo_id,
+            target,
+            source="slider_preset",
+            force=True,
+        ).clamped
+        slider.setValue(target)
+        self.handle_slider_release(index)
+
+    def handle_slider_live_move(self, index, value):
+        if index >= len(self.sliders):
+            return
+
+        self.claim_manual_control("slider")
+        servo_id = self.servo_ids[index]
+        self.send_servo_command("slider", servo_id, value, log=False)
 
     def handle_slider_release(self, index):
         if index >= len(self.sliders):
             return
 
-        servo_name = self.servo_names[index]
-        axis_code = self.SERIAL_AXIS_CODES[index]
+        servo_id = self.servo_ids[index]
+        servo_name = SERVO_DISPLAY_NAMES[servo_id]
+        axis_code = SERVO_AXIS_CODES[servo_id]
         value = self.sliders[index].value()
 
-        if self.serial_communicator and self.serial_communicator.is_connected():
-            self.send_axis_command(axis_code, value, source="Manual", log=False)
+        self.claim_manual_control("slider")
+        if self.get_active_control_route():
+            sent = self.send_servo_command("slider", servo_id, value, log=False)
+            if not sent:
+                self.add_log(
+                    f"Manual command failed: {servo_name} [{axis_code}] -> {value} degrees.",
+                    "error",
+                )
+                return
             self.add_log(
-                f"Manual live command committed: {servo_name} [{axis_code}] -> {value} degrees.",
+                f"Manual live command committed over {self.get_active_route_label()}: {servo_name} [{axis_code}] -> {value} degrees.",
                 "success",
             )
         else:
             self.add_log(
-                f"Manual slider moved for {servo_name}, but serial is not connected yet.",
+                f"Manual slider moved for {servo_name}, but no control route is connected yet.",
                 "warning",
             )
 
     def reset_manual_sliders(self):
-        servo_names = ["Thumb", "Index", "Middle", "Ring", "Pinky", "Wrist", "Thumb Rotate", "Elbow"]
+        self.claim_manual_control("reset")
         for i, slider in enumerate(self.sliders):
-            if servo_names[i] in ["Thumb", "Index", "Middle", "Ring", "Pinky"]:
-                slider.setValue(0)
-            else:
-                slider.setValue(90)
+            slider.setValue(DEFAULT_POSE[self.servo_ids[i]])
+        if self.get_active_control_route():
+            self.send_pose_to_active_transport(
+                self.get_current_manual_pose(),
+                source="manual_reset",
+                log=True,
+                force=True,
+            )
         self.add_log("All manual axes reset to relax state.", "warning")
         self.safety_state_value.setText("Relax pose staged.")
 
+    def claim_manual_control(self, source="slider"):
+        stopped_modes = []
+        if self.opencv_controller:
+            self.stop_opencv()
+            stopped_modes.append("vision")
+        if self.gesture_controller:
+            self.stop_gesture()
+            stopped_modes.append("gesture")
+
+        self.active_motion_source = source
+        if stopped_modes:
+            modes = " and ".join(stopped_modes)
+            self.add_log(f"Manual {source} took control; stopped {modes} mode to prevent servo fighting.", "warning")
+
     def update_dashboard(self):
-        serial_live = bool(self.serial_communicator and self.serial_communicator.is_connected())
+        serial_live = self.is_serial_live()
+        wireless_live = self.is_wireless_live()
+        active_route = self.get_active_control_route()
+        active_label = self.get_active_route_label()
+        requested_route = self.get_requested_control_route()
+        requested_label = self.get_route_label(requested_route)
         opencv_live = self.opencv_controller is not None
         gesture_live = self.gesture_controller is not None
 
@@ -1398,6 +1694,12 @@ class MainWindow(QMainWindow):
             "Connected" if serial_live else "Offline",
             "connected" if serial_live else "disconnected",
         )
+        if hasattr(self, "wireless_status_label"):
+            self.set_status_pill(
+                self.wireless_status_label,
+                "Connected" if wireless_live else "Offline",
+                "connected" if wireless_live else "disconnected",
+            )
         self.set_status_pill(
             self.opencv_status_pill,
             "Live" if opencv_live else "Idle",
@@ -1415,9 +1717,14 @@ class MainWindow(QMainWindow):
             "online" if serial_live else "alert",
         )
         self.set_metric_value(
+            self.metric_labels["wifi"],
+            "Online" if wireless_live else "Offline",
+            "online" if wireless_live else "alert",
+        )
+        self.set_metric_value(
             self.metric_labels["manual"],
-            "Armed" if serial_live else "Idle",
-            "accent" if serial_live else "alert",
+            "Armed" if active_route else "Idle",
+            "accent" if active_route else "alert",
         )
         self.set_metric_value(
             self.metric_labels["vision"],
@@ -1443,33 +1750,48 @@ class MainWindow(QMainWindow):
 
         if gesture_live:
             self.mode_value_label.setText("Gesture Pilot")
-            self.mode_detail_label.setText("Finger and wrist states are streaming over the serial line.")
-            self.route_value_label.setText("Camera -> MediaPipe -> Serial -> ESP32")
+            self.mode_detail_label.setText(f"Finger and wrist states are streaming over {active_label}.")
+            self.route_value_label.setText(f"Camera -> MediaPipe -> {active_label} -> ESP32")
         elif opencv_live:
             self.mode_value_label.setText("Vision Tracking")
-            self.mode_detail_label.setText("OpenCV is shaping a seven-axis pose over the serial line.")
-            self.route_value_label.setText("Camera -> MediaPipe -> Serial -> ESP32")
-        elif serial_live:
+            self.mode_detail_label.setText(f"OpenCV is streaming binary finger states and binary thumb_rotate over {active_label}.")
+            self.route_value_label.setText(f"Camera -> MediaPipe -> {active_label} -> ESP32")
+        elif active_route:
             self.mode_value_label.setText("Manual Live")
-            self.mode_detail_label.setText("Every slider move writes immediately to the prosthetic over serial.")
-            self.route_value_label.setText("GUI sliders and commands -> Serial -> ESP32")
+            self.mode_detail_label.setText(f"Manual sliders and presets are routed through {active_label}.")
+            self.route_value_label.setText(f"GUI sliders and commands -> {active_label} -> ESP32")
         else:
             self.mode_value_label.setText("Standby")
-            self.mode_detail_label.setText("Connect the serial link to arm live manual control.")
+            self.mode_detail_label.setText("Connect serial or wireless to arm live control.")
             self.route_value_label.setText("No active control route yet.")
 
-        if serial_live:
-            self.manual_live_status_label.setText(
-                "Serial is online. Manual sliders are hot, and the same link also carries SpO2 and BPM reports."
-            )
+        if active_route:
+            if requested_route and requested_route != active_route:
+                self.manual_live_status_label.setText(
+                    f"{requested_label} is offline right now, so control is falling back to {active_label}."
+                )
+            else:
+                self.manual_live_status_label.setText(
+                    f"Active control route: {active_label}. Auto mode uses USB serial first, then WiFi if serial is offline."
+                )
         else:
             self.manual_live_status_label.setText(
-                "Serial is offline. You can stage values now, but motion begins only after connection."
+                "No active control route. Connect USB serial first, or use WiFi TCP for untethered demos."
             )
 
         if hasattr(self, "health_live_start_btn"):
             self.health_live_start_btn.setEnabled(serial_live and not self.health_live_enabled)
             self.health_live_stop_btn.setEnabled(serial_live and self.health_live_enabled)
+
+        if hasattr(self, "wifi_save_btn"):
+            self.wifi_save_btn.setEnabled(serial_live)
+            self.wifi_reboot_btn.setEnabled(serial_live)
+            self.wifi_disable_btn.setEnabled(serial_live)
+            self.device_rename_btn.setEnabled(serial_live or wireless_live)
+
+        if hasattr(self, "wifi_connect_btn"):
+            self.wifi_connect_btn.setEnabled(not wireless_live)
+            self.wifi_disconnect_btn.setEnabled(wireless_live)
 
         if serial_live:
             self.timer.start(1000)
@@ -1497,6 +1819,7 @@ class MainWindow(QMainWindow):
         self.serial_communicator = SerialCommunicator(port)
         self.health_live_enabled = False
         if self.serial_communicator.connect():
+            self.servo_safety.reset_tracking()
             self.serial_helper_label.setText(f"Serial line armed on {port} at 115200 baud for prosthetic + health data.")
             self.add_log(f"Serial connected on {port}.", "success")
             self.reset_health_display()
@@ -1515,6 +1838,45 @@ class MainWindow(QMainWindow):
         self.reset_health_display()
         self.update_dashboard()
 
+    def connect_wireless(self):
+        ip = self.wifi_ip_input.text().strip()
+        port_text = self.wifi_port_input.text().strip() or "8080"
+
+        if not ip:
+            QMessageBox.warning(self, "Missing IP", "Enter the ESP32 IP address printed after WiFi connection.")
+            return
+
+        try:
+            port = int(port_text)
+        except ValueError:
+            QMessageBox.warning(self, "Invalid Port", "Enter a numeric TCP port.")
+            return
+
+        self.wifi_communicator = WiFiCommunicator(ip, port)
+        if self.wifi_communicator.connect():
+            self.servo_safety.reset_tracking()
+            response = self.wifi_communicator.last_response
+            if response.startswith("PONG,"):
+                parts = response.split(",", 2)
+                if len(parts) >= 2 and parts[1]:
+                    self.device_name = parts[1]
+                    self.device_name_input.setText(parts[1])
+            self.wifi_control_feedback_label.setText(f"Wireless control connected to {ip}:{port}.")
+            self.add_log(f"Wireless control connected to {ip}:{port}.", "success")
+        else:
+            self.wifi_communicator = None
+            self.wifi_control_feedback_label.setText("Wireless connection failed. Check ESP32 IP, WiFi, and port 8080.")
+            self.add_log("Wireless connection failed.", "error")
+        self.update_dashboard()
+
+    def disconnect_wireless(self):
+        if self.wifi_communicator:
+            self.wifi_communicator.disconnect()
+            self.wifi_communicator = None
+            self.add_log("Wireless control disconnected.", "warning")
+        self.wifi_control_feedback_label.setText("Wireless control is offline.")
+        self.update_dashboard()
+
     def check_connections(self):
         if self.serial_communicator and not self.serial_communicator.is_connected():
             self.serial_communicator.disconnect()
@@ -1525,54 +1887,318 @@ class MainWindow(QMainWindow):
             self.reset_health_display()
             self.update_dashboard()
 
+    def rename_esp32(self):
+        name = self.device_name_input.text().strip()
+
+        if not name:
+            QMessageBox.warning(self, "Missing Name", "Enter the new ESP32 device name first.")
+            return
+
+        if any(ch in name for ch in "\r\n,"):
+            QMessageBox.warning(self, "Invalid Name", "The ESP32 name cannot contain commas or new lines.")
+            return
+
+        command = f"NAME:{name}"
+        if self.serial_communicator and self.serial_communicator.is_connected():
+            sent = self.serial_communicator.send_command(command)
+            if sent:
+                self.wifi_feedback_label.setText(f"Rename request sent for {name}.")
+                self.add_log(f"Rename request sent for {name}.", "success")
+            else:
+                self.wifi_feedback_label.setText("Failed to send rename request over serial.")
+                self.add_log("Failed to send rename request over serial.", "error")
+            return
+
+        if self.wifi_communicator and self.wifi_communicator.is_connected():
+            response = self.wifi_communicator.send_command(command, expect_response=True)
+            if response and response.startswith("NAME,SAVED,"):
+                saved_name = response.split(",", 2)[2]
+                self.device_name = saved_name
+                self.device_name_input.setText(saved_name)
+                self.wifi_feedback_label.setText(f"ESP32 renamed to {saved_name}. Reboot ESP32 to apply the hostname.")
+                self.add_log(f"ESP32 renamed to {saved_name} over wireless.", "success")
+            else:
+                self.wifi_feedback_label.setText("Wireless rename failed.")
+                self.add_log("Wireless rename failed.", "error")
+            self.update_dashboard()
+            return
+
+        QMessageBox.warning(self, "Connection Required", "Connect serial or wireless before renaming the ESP32.")
+
+    def save_wifi_credentials(self):
+        if not self.serial_communicator or not self.serial_communicator.is_connected():
+            QMessageBox.warning(self, "Serial Required", "Connect serial before saving WiFi credentials.")
+            return
+
+        ssid = self.wifi_ssid_input.text().strip()
+        password = self.wifi_password_input.text()
+
+        if not ssid:
+            QMessageBox.warning(self, "Missing SSID", "Enter the WiFi network name first.")
+            return
+
+        if "\n" in ssid or "\r" in ssid or "\n" in password or "\r" in password:
+            QMessageBox.warning(self, "Invalid WiFi Text", "WiFi SSID and password cannot contain new lines.")
+            return
+
+        if " PASS:" in ssid:
+            QMessageBox.warning(self, "Invalid SSID", 'The SSID cannot contain " PASS:".')
+            return
+
+        command = f"SSID:{ssid} PASS:{password}"
+        if self.serial_communicator.send_command(command):
+            self.wifi_password_input.clear()
+            self.wifi_feedback_label.setText(f"WiFi credentials sent for {ssid}. Waiting for ESP32 confirmation.")
+            self.add_log(f"WiFi credentials sent for {ssid}. Password was not logged.", "success")
+        else:
+            self.wifi_feedback_label.setText("Failed to send WiFi credentials over serial.")
+            self.add_log("Failed to send WiFi credentials over serial.", "error")
+
+    def disable_esp32_wifi(self):
+        if not self.serial_communicator or not self.serial_communicator.is_connected():
+            QMessageBox.warning(self, "Serial Required", "Connect serial before disabling WiFi on the ESP32.")
+            return
+
+        if self.serial_communicator.send_command("WIFI:OFF"):
+            if self.wifi_communicator and self.wifi_communicator.is_connected():
+                self.disconnect_wireless()
+            message = "WiFi disable request sent. The ESP32 will stay in serial-only mode until WiFi is re-enabled."
+            self.wifi_feedback_label.setText(message)
+            self.wifi_control_feedback_label.setText("ESP32 WiFi disable request sent over serial.")
+            self.serial_helper_label.setText(message)
+            self.add_log("ESP32 WiFi disable command sent over serial.", "warning")
+        else:
+            self.wifi_feedback_label.setText("Failed to send WiFi disable request over serial.")
+            self.add_log("Failed to send WiFi disable request over serial.", "error")
+
+    def reboot_esp32(self):
+        if not self.serial_communicator or not self.serial_communicator.is_connected():
+            QMessageBox.warning(self, "Serial Required", "Connect serial before rebooting the ESP32.")
+            return
+
+        if self.serial_communicator.send_command("REBOOT"):
+            self.servo_safety.reset_tracking()
+            self.wifi_feedback_label.setText("Reboot command sent. The serial link may disconnect briefly.")
+            self.add_log("Reboot command sent to ESP32.", "warning")
+        else:
+            self.wifi_feedback_label.setText("Failed to send reboot command.")
+            self.add_log("Failed to send reboot command.", "error")
+
     def advance_show_mode(self):
         """Advance to the next show mode in the demonstration sequence"""
         # This method handles automatic progression through different show modes
         # Implementation depends on what show modes are available
         pass
 
-    def send_axis_command(self, axis_code, value, source="Manual", log=False):
-        if not self.serial_communicator or not self.serial_communicator.is_connected():
+    def send_control_command(self, command, source="Control", log=False):
+        route = self.get_active_control_route()
+        if route == "wifi":
+            sent = self.wifi_communicator.send_command(command)
+        elif route == "serial":
+            sent = self.serial_communicator.send_command(command)
+        else:
+            if log:
+                self.add_log(f"{source} command blocked: no active control route.", "error")
             return False
 
-        if self.serial_communicator.send_command(f"{axis_code},{value}"):
+        if sent:
             if log:
-                self.add_log(f"{source} axis command sent: {axis_code},{value}.", "success")
+                self.add_log(f"{source} command sent over {self.get_active_route_label()}: {command}.", "success")
             return True
 
         if log:
-            self.add_log(f"{source} axis command failed: {axis_code},{value}.", "error")
+            self.add_log(f"{source} command failed over {self.get_active_route_label()}: {command}.", "error")
         return False
 
-    def send_pose_over_serial(self, angles, source="Vision", log=False):
-        for axis_code, value in zip(self.SERIAL_AXIS_CODES, angles):
-            if not self.send_axis_command(axis_code, value, source=source, log=False):
-                return False
+    def format_servo_send_log(self, safe_command, sent, state=None):
+        if state is None:
+            return (
+                f"source={safe_command.source} servo={safe_command.servo} "
+                f"requested={safe_command.requested} clamped={safe_command.clamped} sent={sent}"
+            )
 
+        return (
+            f"source={safe_command.source} servo={safe_command.servo} state={int(bool(state))} "
+            f"requested={safe_command.requested} clamped={safe_command.clamped} "
+            f"angle={safe_command.clamped} sent={sent}"
+        )
+
+    def send_servo_command(self, source, servo_name, requested_angle, log=False, force=False, state=None):
+        try:
+            safe_command = self.servo_safety.prepare_servo_command(
+                servo_name,
+                requested_angle,
+                source=source,
+                force=force,
+            )
+        except ValueError as exc:
+            self.add_log(str(exc), "error")
+            print(f"source={source} error={exc}")
+            return False
+
+        if not safe_command.should_send:
+            print(self.format_servo_send_log(safe_command, f"skipped:{safe_command.reason or 'unchanged'}", state=state))
+            return True
+
+        route = self.get_active_control_route()
+        if not route:
+            if log:
+                self.add_log(f"{source} command blocked: no active control route.", "error")
+            print(self.format_servo_send_log(safe_command, "blocked:no_route", state=state))
+            return False
+
+        sent = self.send_control_command(safe_command.command, source=source, log=False)
+        if sent:
+            self.servo_safety.record_servo_sent(safe_command)
+            print(self.format_servo_send_log(safe_command, safe_command.clamped, state=state))
+            if log:
+                self.add_log(self.format_servo_send_log(safe_command, safe_command.clamped, state=state), "success")
+            return True
+
+        print(self.format_servo_send_log(safe_command, "failed", state=state))
         if log:
-            pose_text = ", ".join(map(str, angles))
-            self.add_log(f"{source} pose streamed over serial: [{pose_text}].", "info")
+            self.add_log(f"{source} command failed: {safe_command.command}.", "error")
+        return False
+
+    def send_servo_angle(self, servo_name, value, source="control", log=False, force=False):
+        return self.send_servo_command(source, servo_name, value, log=log, force=force)
+
+    def send_axis_command(self, axis_code, value, source="Manual", log=False):
+        servo_name = AXIS_CODE_TO_SERVO.get(str(axis_code).strip().upper())
+        if not servo_name:
+            if log:
+                self.add_log(f"{source} command blocked: unknown axis {axis_code}.", "error")
+            return False
+        return self.send_servo_command(source, servo_name, value, log=log)
+
+    def print_pose_servo_debug(self, safe_pose):
+        for servo, requested, clamped in zip(
+            SERVO_ORDER,
+            safe_pose.requested_values,
+            safe_pose.clamped_values,
+        ):
+            print(
+                f"source={safe_pose.source} servo={servo} "
+                f"requested={requested} clamped={clamped} sent={clamped}"
+            )
+
+    def thumb_rotate_angle_from_live(self, live_value):
+        return 180 if int(bool(live_value)) else 90
+
+    def vision_angle_from_state(self, servo_name, state):
+        live = int(bool(state))
+        if servo_name == "thumb_rotate":
+            return 180 if live else 90
+        return 180 if live else 0
+
+    def log_thumb_rotate_live_value(self, live_value, source):
+        live = int(bool(live_value))
+        return self.thumb_rotate_angle_from_live(live)
+
+    def send_vision_state_command(self, servo_name, state):
+        live = int(bool(state))
+        angle = self.vision_angle_from_state(servo_name, live)
+
+        try:
+            safe_command = self.servo_safety.prepare_servo_command(
+                servo_name,
+                angle,
+                source="vision",
+            )
+        except ValueError as exc:
+            self.add_log(str(exc), "error")
+            print(f"source=vision servo={servo_name} state={live} angle={angle} sent=error")
+            return False
+
+        sent = self.send_servo_command("vision", safe_command.servo, angle, state=live)
+        if sent:
+            self.last_vision_states[safe_command.servo] = live
+        return sent
+
+    def send_pose_to_active_transport(self, angles, source="control", log=False, force=False):
+        route = self.get_active_control_route()
+        safe_pose = self.servo_safety.prepare_pose_command(angles, source=source, force=force)
+
+        if not safe_pose.should_send:
+            print(safe_pose.log_line)
+            return True
+
+        pose_values = safe_pose.clamped_values
+
+        if route == "wifi":
+            sent = self.wifi_communicator.send_angles(pose_values)
+        elif route == "serial":
+            sent = self.serial_communicator.send_command(f"POSE,{','.join(map(str, pose_values))}")
+        else:
+            if log:
+                self.add_log(f"{source} pose blocked: no active control route.", "error")
+            return False
+
+        if not sent:
+            if log:
+                self.add_log(f"{source} pose failed over {self.get_active_route_label()}.", "error")
+            print(
+                f"source={source} pose_requested={safe_pose.requested_values} "
+                f"pose_clamped={safe_pose.clamped_values} sent=failed"
+            )
+            return False
+
+        self.servo_safety.record_pose_sent(safe_pose)
+        print(safe_pose.log_line)
+        if str(source).lower() == "gesture":
+            self.print_pose_servo_debug(safe_pose)
+        if log:
+            pose_text = ", ".join(map(str, pose_values))
+            self.add_log(f"{source} pose streamed over {self.get_active_route_label()}: [{pose_text}].", "info")
         return True
 
+    def send_pose_to_all_transports(self, angles, source="control", log=False, force=True):
+        safe_pose = self.servo_safety.prepare_pose_command(angles, source=source, force=force)
+        pose_values = safe_pose.clamped_values
+        sent_any = False
+
+        if self.serial_communicator and self.serial_communicator.is_connected():
+            sent_any = self.serial_communicator.send_command(f"POSE,{','.join(map(str, pose_values))}") or sent_any
+
+        if self.wifi_communicator and self.wifi_communicator.is_connected():
+            sent_any = self.wifi_communicator.send_angles(pose_values) or sent_any
+
+        if sent_any:
+            self.servo_safety.record_pose_sent(safe_pose)
+            print(safe_pose.log_line)
+            if log:
+                pose_text = ", ".join(map(str, pose_values))
+                self.add_log(f"{source} pose sent to every connected route: [{pose_text}].", "warning")
+            return True
+
+        print(
+            f"source={source} pose_requested={safe_pose.requested_values} "
+            f"pose_clamped={safe_pose.clamped_values} sent=blocked:no_route"
+        )
+        if log:
+            self.add_log(f"{source} pose blocked: no connected route.", "error")
+        return False
+
     def send_serial_command(self, command, label=None):
-        if not self.serial_communicator:
-            QMessageBox.warning(self, "Serial Required", "Connect serial before sending commands.")
+        if not self.get_active_control_route():
+            QMessageBox.warning(self, "Control Link Required", "Connect wireless or serial before sending commands.")
             return
 
-        if self.serial_communicator.send_command(command):
+        self.claim_manual_control("command")
+        if self.send_control_command(command, source=label or "Command", log=False):
             action_name = label or command
-            self.command_feedback_label.setText(f"Last preset fired: {action_name} [{command}]")
-            self.latest_pose_value.setText(f"Serial command sent: {command}")
-            self.add_log(f"Serial command sent: {command}.", "success")
+            self.command_feedback_label.setText(f"Last preset fired: {action_name} [{command}] over {self.get_active_route_label()}")
+            self.latest_pose_value.setText(f"{self.get_active_route_label()} command sent: {command}")
+            self.add_log(f"Command sent over {self.get_active_route_label()}: {command}.", "success")
         else:
-            self.add_log(f"Serial command failed: {command}.", "error")
+            self.add_log(f"Command failed: {command}.", "error")
 
     def start_opencv(self):
         if not MEDIAPIPE_AVAILABLE:
             QMessageBox.warning(self, "MediaPipe Missing", "Install MediaPipe to enable OpenCV tracking.")
             return
-        if not self.serial_communicator:
-            QMessageBox.warning(self, "Serial Required", "Connect serial before starting vision tracking.")
+        if not self.get_active_control_route():
+            QMessageBox.warning(self, "Control Link Required", "Connect wireless or serial before starting vision tracking.")
             return
         if self.opencv_controller:
             self.add_log("Vision tracking is already running.", "info")
@@ -1585,21 +2211,39 @@ class MainWindow(QMainWindow):
         self.opencv_controller.frame_signal.connect(self.update_camera)
         self.opencv_controller.angles_signal.connect(self.send_auto_angles)
         self.opencv_controller.start()
+        self.active_motion_source = "vision"
+        self.last_vision_states = {}
         self.opencv_readout_label.setText("Vision tracking is warming up.")
-        self.safety_state_value.setText("Camera reserved for serial vision tracking.")
-        self.add_log("Vision tracking started.", "success")
+        self.safety_state_value.setText(f"Camera reserved for {self.get_active_route_label()} vision tracking.")
+        self.add_log(f"Vision tracking started over {self.get_active_route_label()}.", "success")
         self.update_dashboard()
 
     def send_auto_angles(self, angles):
-        print(f"OpenCV sending angles: {angles}")  # Debug output
-        if self.send_pose_over_serial(angles, source="Vision", log=False):
-            pose_text = ", ".join(map(str, angles))
-            self.opencv_readout_label.setText(f"Live serial pose: [{pose_text}]")
-            self.latest_pose_value.setText(f"Vision pose: [{pose_text}]")
+        if self.active_motion_source != "vision":
+            return
+
+        if not isinstance(angles, dict):
+            return
+
+        sent_states = {}
+        for servo_name in VISION_SERVOS:
+            if servo_name not in angles:
+                continue
+            state = int(bool(angles[servo_name]))
+            if self.send_vision_state_command(servo_name, state):
+                sent_states[servo_name] = state
+
+        if sent_states:
+            state_text = ", ".join(
+                f"{servo}={state}->{self.vision_angle_from_state(servo, state)}"
+                for servo, state in sent_states.items()
+            )
+            self.opencv_readout_label.setText(f"Live {self.get_active_route_label()} vision states: [{state_text}]")
+            self.latest_pose_value.setText(f"Vision binary states: [{state_text}]")
 
             now = monotonic()
             if now - self.last_auto_log_ts >= 1.0:
-                self.add_log(f"Vision pose streamed over serial: [{pose_text}].", "info")
+                self.add_log(f"Vision binary states streamed over {self.get_active_route_label()}: [{state_text}].", "info")
                 self.last_auto_log_ts = now
 
     def stop_opencv(self):
@@ -1608,11 +2252,13 @@ class MainWindow(QMainWindow):
             self.opencv_controller = None
             self.set_camera_placeholder(
                 self.camera_label,
-                "Vision feed is idle.\nConnect serial and start tracking to stream angles over the hardware line.",
+                "Vision feed is idle.\nConnect wireless or serial and start tracking to stream angles to the ESP32.",
             )
             self.opencv_readout_label.setText("No live pose yet.")
             self.safety_state_value.setText("Camera released from vision tracking.")
             self.add_log("Vision tracking stopped.", "warning")
+            if self.active_motion_source == "vision":
+                self.active_motion_source = None
         self.update_dashboard()
 
     def update_camera(self, pixmap):
@@ -1622,8 +2268,8 @@ class MainWindow(QMainWindow):
         if not GESTURE_MEDIAPIPE:
             QMessageBox.warning(self, "MediaPipe Missing", "Install MediaPipe to enable gesture tracking.")
             return
-        if not self.serial_communicator:
-            QMessageBox.warning(self, "Serial Required", "Connect serial before starting gesture tracking.")
+        if not self.get_active_control_route():
+            QMessageBox.warning(self, "Control Link Required", "Connect wireless or serial before starting gesture tracking.")
             return
         if self.gesture_controller:
             self.add_log("Gesture tracking is already running.", "info")
@@ -1636,9 +2282,10 @@ class MainWindow(QMainWindow):
         self.gesture_controller.frame_signal.connect(self.update_gesture_camera)
         self.gesture_controller.gesture_signal.connect(self.send_gesture_data)
         self.gesture_controller.start()
+        self.active_motion_source = "gesture"
         self.gesture_readout_label.setText("Gesture tracking is warming up.")
-        self.safety_state_value.setText("Camera reserved for gesture control.")
-        self.add_log("Hand gesture tracking started.", "success")
+        self.safety_state_value.setText(f"Camera reserved for {self.get_active_route_label()} gesture control.")
+        self.add_log(f"Hand gesture tracking started over {self.get_active_route_label()}.", "success")
         self.update_dashboard()
 
     def stop_gesture(self):
@@ -1647,42 +2294,51 @@ class MainWindow(QMainWindow):
             self.gesture_controller = None
             self.set_camera_placeholder(
                 self.gesture_camera_label,
-                "Gesture feed is idle.\nConnect serial and start hand tracking to drive fingers and wrist.",
+                "Gesture feed is idle.\nConnect wireless or serial and start hand tracking to drive fingers and wrist.",
             )
             self.gesture_readout_label.setText("Awaiting your hand.")
             self.safety_state_value.setText("Camera released from gesture control.")
             self.add_log("Hand gesture tracking stopped.", "warning")
+            if self.active_motion_source == "gesture":
+                self.active_motion_source = None
         self.update_dashboard()
 
     def update_gesture_camera(self, pixmap):
         self.update_camera_surface(self.gesture_camera_label, pixmap)
 
     def send_gesture_data(self, gesture_data):
-        if not self.serial_communicator:
+        if not self.get_active_control_route():
+            return
+        if self.active_motion_source != "gesture":
             return
 
+        thumb_rotate_live = gesture_data.get(
+            "thumb_rotate_live",
+            1 if gesture_data.get("thumb_bend", gesture_data.get("thumb_rotate", 90)) >= 90 else 0,
+        )
+        thumb_rotate_angle = self.log_thumb_rotate_live_value(thumb_rotate_live, "gesture")
         commands = [
-            f"T,{gesture_data['thumb_bend']}",
-            f"I,{gesture_data['index']}",
-            f"M,{gesture_data['middle']}",
-            f"R,{gesture_data['ring']}",
-            f"K,{gesture_data['pinky']}",
-            f"O,{gesture_data['thumb_rotate']}",
-            f"W,{gesture_data['wrist']}",
+            ("thumb_rotate", thumb_rotate_angle),
+            ("index", 180 if gesture_data["index"] else 0),
+            ("middle", 180 if gesture_data["middle"] else 0),
+            ("ring", 180 if gesture_data["ring"] else 0),
+            ("pinky", 180 if gesture_data["pinky"] else 0),
+            ("wrist", gesture_data["wrist"]),
         ]
 
-        for cmd in commands:
-            self.serial_communicator.send_command(cmd)
+        for servo_name, angle in commands:
+            if not self.send_servo_command("gesture", servo_name, angle, log=False):
+                return
 
         readout = (
-            f"Thumb {gesture_data['thumb_bend']} | Thumb Rotate {gesture_data['thumb_rotate']} | "
+            f"Thumb signal {gesture_data['thumb_bend']} -> Thumb Rotate {int(bool(thumb_rotate_live))}:{thumb_rotate_angle} | "
             f"Index {gesture_data['index']} | Middle {gesture_data['middle']} | "
             f"Ring {gesture_data['ring']} | Pinky {gesture_data['pinky']} | "
             f"Wrist {gesture_data['wrist']}"
         )
         self.gesture_readout_label.setText(readout)
         self.latest_pose_value.setText(
-            f"Gesture payload: T{gesture_data['thumb_bend']} O{gesture_data['thumb_rotate']} "
+            f"Gesture payload: O{thumb_rotate_angle} "
             f"I{gesture_data['index']} M{gesture_data['middle']} "
             f"R{gesture_data['ring']} K{gesture_data['pinky']} "
             f"W{gesture_data['wrist']}"
@@ -1690,17 +2346,19 @@ class MainWindow(QMainWindow):
 
         now = monotonic()
         if now - self.last_gesture_log_ts >= 1.0:
-            self.add_log("Gesture payload streamed over serial.", "info")
+            self.add_log(f"Gesture payload streamed over {self.get_active_route_label()}.", "info")
             self.last_gesture_log_ts = now
 
     def emergency_stop(self):
         self.stop_opencv()
         self.stop_gesture()
 
-        if self.serial_communicator and self.serial_communicator.is_connected():
-            self.serial_communicator.send_command("R")
-            self.serial_communicator.send_command("W,90")
-            self.serial_communicator.send_command("O,90")
+        self.send_pose_to_all_transports(
+            self.servo_safety.default_pose_list(),
+            source="emergency",
+            log=True,
+            force=True,
+        )
 
         self.safety_state_value.setText("Emergency stop executed. Hand open requested and wrist returned to neutral.")
         self.add_log("Emergency stop executed.", "error")
@@ -1709,6 +2367,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self.emergency_stop()
         self.disconnect_serial()
+        self.disconnect_wireless()
         event.accept()
 
 

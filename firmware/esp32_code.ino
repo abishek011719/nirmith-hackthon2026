@@ -15,30 +15,50 @@
 #include <BlynkSimpleEsp32.h>
 
 const int MAIN_SERVO_COUNT = 6;
-const int WIFI_ANGLE_COUNT = 7;
+const int WIFI_ANGLE_COUNT = 8;
+
+#define THUMB_PIN          27
+#define INDEX_PIN          32
+#define MIDDLE_PIN         14
+#define RING_PIN           12
+#define PINKY_PIN          13
+#define WRIST_PIN          26
+#define THUMB_ROTATE_PIN   33
+#define ELBOW_PIN          25
+
+enum ServoId : uint8_t {
+  SERVO_THUMB = 0,
+  SERVO_INDEX = 1,
+  SERVO_MIDDLE = 2,
+  SERVO_RING = 3,
+  SERVO_PINKY = 4,
+  SERVO_WRIST = 5,
+  SERVO_THUMB_ROTATE = 6,
+  SERVO_ELBOW = 7,
+  SERVO_UNKNOWN = 255
+};
 
 Servo servos[MAIN_SERVO_COUNT];
 const int servoPins[MAIN_SERVO_COUNT] = {
-26,  // Thumb
-  15,    // Index (changed from 4 to 15)
-  14,  // Middle
-  12,  // Ring
-  13,  // Pinky
-  25   // Wrist
+  THUMB_PIN,
+  INDEX_PIN,
+  MIDDLE_PIN,
+  RING_PIN,
+  PINKY_PIN,
+  WRIST_PIN
 };
 
 Servo thumbRotate;
 Servo elbow;
 MAX30105 particleSensor;
 
-const int THUMB_ROTATE_PIN = 32;
-const int ELBOW_PIN = 33;
 const uint8_t I2C_SDA_PIN = 21;
 const uint8_t I2C_SCL_PIN = 22;
 const uint8_t BUZZER_PIN = 19;
 
 const char* apSSID = "Hamara_Hand_Setup";
 const char* apPass = "";
+String deviceName = "BlackNox-Hand";
 // Blynk WiFi credentials (will be set through software)
 char blynkSSID[32] = "";
 char blynkPass[32] = "";
@@ -48,17 +68,18 @@ Preferences preferences;
 
 unsigned long lastDataTime = 0;
 const unsigned long timeoutMs = 5000;
+const unsigned long wifiConnectTimeoutMs = 15000;
 bool wifiEnabled = false;
 bool wifiControlActive = false;
 bool bluetoothEnabled = false;
 
-int servoPos[MAIN_SERVO_COUNT] = {90, 90, 90, 90, 90, 90};
+int servoPos[MAIN_SERVO_COUNT] = {0, 0, 0, 0, 0, 90};
 int wristPos = 90;
 int thumbRotPos = 90;
-int elbowPos = 0;
+int elbowPos = 90;
 
-const int THUMB_OPEN = 90;
-const int THUMB_CLOSE = 170;
+const int THUMB_ROTATE_OPEN = 90;
+const int THUMB_ROTATE_CLOSE = 180;
 
 String serialBuffer = "";
 // String bluetoothBuffer = "";
@@ -136,6 +157,160 @@ int decodeFingerValue(int rawValue) {
     return rawValue ? 180 : 0;
   }
   return constrain(rawValue, 0, 180);
+}
+
+const char* servoNameForId(ServoId id) {
+  switch (id) {
+    case SERVO_THUMB: return "thumb";
+    case SERVO_INDEX: return "index";
+    case SERVO_MIDDLE: return "middle";
+    case SERVO_RING: return "ring";
+    case SERVO_PINKY: return "pinky";
+    case SERVO_WRIST: return "wrist";
+    case SERVO_THUMB_ROTATE: return "thumb_rotate";
+    case SERVO_ELBOW: return "elbow";
+    default: return "unknown";
+  }
+}
+
+String normalizeServoToken(String token) {
+  token.trim();
+  token.toLowerCase();
+  token.replace(" ", "_");
+  token.replace("-", "_");
+  return token;
+}
+
+ServoId servoIdFromToken(String token) {
+  token = normalizeServoToken(token);
+
+  if (token == "t" || token == "thumb") return SERVO_THUMB;
+  if (token == "i" || token == "index") return SERVO_INDEX;
+  if (token == "m" || token == "middle") return SERVO_MIDDLE;
+  if (token == "r" || token == "ring") return SERVO_RING;
+  if (token == "k" || token == "p" || token == "pinky" || token == "little") return SERVO_PINKY;
+  if (token == "w" || token == "wrist") return SERVO_WRIST;
+  if (
+      token == "o" ||
+      token == "thumb_rotate" ||
+      token == "thumbrotate" ||
+      token == "thumb_rotation" ||
+      token == "thumbrotation" ||
+      token == "inside_thumb" ||
+      token == "inner_thumb" ||
+      token == "thumb_inside") {
+    return SERVO_THUMB_ROTATE;
+  }
+  if (token == "e" || token == "elbow") return SERVO_ELBOW;
+
+  return SERVO_UNKNOWN;
+}
+
+bool isFingerServo(ServoId id) {
+  return id == SERVO_THUMB ||
+         id == SERVO_INDEX ||
+         id == SERVO_MIDDLE ||
+         id == SERVO_RING ||
+         id == SERVO_PINKY;
+}
+
+Servo& servoForId(ServoId id) {
+  switch (id) {
+    case SERVO_THUMB: return servos[0];
+    case SERVO_INDEX: return servos[1];
+    case SERVO_MIDDLE: return servos[2];
+    case SERVO_RING: return servos[3];
+    case SERVO_PINKY: return servos[4];
+    case SERVO_WRIST: return servos[5];
+    case SERVO_THUMB_ROTATE: return thumbRotate;
+    case SERVO_ELBOW: return elbow;
+    default: return elbow;
+  }
+}
+
+int& servoPositionForId(ServoId id) {
+  switch (id) {
+    case SERVO_THUMB: return servoPos[0];
+    case SERVO_INDEX: return servoPos[1];
+    case SERVO_MIDDLE: return servoPos[2];
+    case SERVO_RING: return servoPos[3];
+    case SERVO_PINKY: return servoPos[4];
+    case SERVO_WRIST: return servoPos[5];
+    case SERVO_THUMB_ROTATE: return thumbRotPos;
+    case SERVO_ELBOW: return elbowPos;
+    default: return elbowPos;
+  }
+}
+
+int clampAngle(ServoId id, int angle) {
+  if (id == SERVO_THUMB_ROTATE) {
+    return constrain(angle, 90, 180);
+  }
+  return constrain(angle, 0, 180);
+}
+
+int clampAngle(const String& servoName, int angle) {
+  return clampAngle(servoIdFromToken(servoName), angle);
+}
+
+int defaultDeadbandForServo(ServoId id) {
+  return 0;
+}
+
+void printServoLog(const char* source, ServoId id, int requested, int clamped, const String& sent) {
+  Serial.print(F("source="));
+  Serial.print(source);
+  Serial.print(F(" servo="));
+  Serial.print(servoNameForId(id));
+  Serial.print(F(" requested="));
+  Serial.print(requested);
+  Serial.print(F(" clamped="));
+  Serial.print(clamped);
+  Serial.print(F(" sent="));
+  Serial.println(sent);
+}
+
+bool writeServoSafe(
+    ServoId id,
+    int requested,
+    const char* source,
+    int deadband = -1,
+    bool logResult = true,
+    bool force = false) {
+  if (id == SERVO_UNKNOWN) {
+    Serial.print(F("source="));
+    Serial.print(source);
+    Serial.print(F(" servo=unknown requested="));
+    Serial.print(requested);
+    Serial.println(F(" error=unknown_servo"));
+    return false;
+  }
+
+  int clamped = clampAngle(id, requested);
+  int& current = servoPositionForId(id);
+  int effectiveDeadband = deadband >= 0 ? deadband : defaultDeadbandForServo(id);
+
+  if (!force && abs(clamped - current) <= effectiveDeadband) {
+    if (logResult) {
+      printServoLog(source, id, requested, clamped, String("skipped:unchanged"));
+    }
+    return false;
+  }
+
+  servoForId(id).write(clamped);
+  current = clamped;
+  if (id == SERVO_WRIST) {
+    wristPos = clamped;
+  } else if (id == SERVO_THUMB_ROTATE) {
+    thumbRotPos = clamped;
+  } else if (id == SERVO_ELBOW) {
+    elbowPos = clamped;
+  }
+
+  if (logResult) {
+    printServoLog(source, id, requested, clamped, String(clamped));
+  }
+  return true;
 }
 
 bool initializeMax30102() {
@@ -353,82 +528,56 @@ void icuAlarmSound() {
   }
 }
 
-void smoothMove(Servo& servo, int& current, int target) {
-  target = constrain(target, 0, 180);
+void smoothMove(ServoId id, int target, const char* source) {
+  int current = servoPositionForId(id);
+  target = clampAngle(id, target);
 
   if (current < target) {
     for (int i = current; i <= target; i++) {
-      servo.write(i);
+      writeServoSafe(id, i, source, 0, false, true);
       delay(10);
     }
   } else {
     for (int i = current; i >= target; i--) {
-      servo.write(i);
+      writeServoSafe(id, i, source, 0, false, true);
       delay(10);
     }
   }
 
-  current = target;
+  writeServoSafe(id, target, source, 0, true, true);
 }
 
 void grab() {
-  if (thumbRotPos != THUMB_CLOSE) {
-    thumbRotate.write(THUMB_CLOSE);
-    thumbRotPos = THUMB_CLOSE;
-  }
-
+  writeServoSafe(SERVO_THUMB_ROTATE, THUMB_ROTATE_CLOSE, "preset", -1, true, true);
   for (int i = 0; i < 5; i++) {
-    servos[i].write(180);
-    servoPos[i] = 180;
+    writeServoSafe((ServoId)i, 180, "preset", -1, true, true);
   }
 }
 
 void openHand() {
   for (int i = 0; i < 5; i++) {
-    servos[i].write(0);
-    servoPos[i] = 0;
+    writeServoSafe((ServoId)i, 0, "preset", -1, true, true);
   }
 
-  if (thumbRotPos != THUMB_OPEN) {
-    thumbRotate.write(THUMB_OPEN);
-    thumbRotPos = THUMB_OPEN;
-  }
+  writeServoSafe(SERVO_THUMB_ROTATE, THUMB_ROTATE_OPEN, "preset", -1, true, true);
 }
 
 void tripodGrip() {
-  if (thumbRotPos != THUMB_CLOSE) {
-    thumbRotate.write(THUMB_CLOSE);
-    thumbRotPos = THUMB_CLOSE;
-  }
-
-  servos[0].write(180);
-  servos[1].write(180);
-  servos[2].write(180);
-  servos[3].write(0);
-  servos[4].write(0);
-
-  servoPos[0] = 180;
-  servoPos[1] = 180;
-  servoPos[2] = 180;
-  servoPos[3] = 0;
-  servoPos[4] = 0;
+  writeServoSafe(SERVO_THUMB_ROTATE, THUMB_ROTATE_CLOSE, "preset", -1, true, true);
+  writeServoSafe(SERVO_THUMB, 180, "preset", -1, true, true);
+  writeServoSafe(SERVO_INDEX, 180, "preset", -1, true, true);
+  writeServoSafe(SERVO_MIDDLE, 180, "preset", -1, true, true);
+  writeServoSafe(SERVO_RING, 0, "preset", -1, true, true);
+  writeServoSafe(SERVO_PINKY, 0, "preset", -1, true, true);
 }
 
 void applyNeutralPose() {
-  // Fingers 0-4 to 0
   for (int i = 0; i < 5; i++) {
-    servos[i].write(0);
-    servoPos[i] = 0;
+    writeServoSafe((ServoId)i, 0, "neutral", -1, true, true);
   }
-
-  // Wrist to 90
-  servos[5].write(90);
-  servoPos[5] = 90;
-  wristPos = 90;
-
-  // Thumb rotate to 90
-  thumbRotate.write(90);
-  thumbRotPos = 90;
+  writeServoSafe(SERVO_WRIST, 90, "neutral", -1, true, true);
+  writeServoSafe(SERVO_THUMB_ROTATE, 90, "neutral", -1, true, true);
+  writeServoSafe(SERVO_ELBOW, 90, "neutral", -1, true, true);
 }
 
 bool parseAnglePacket(const String& packet, int* angles) {
@@ -443,125 +592,48 @@ bool parseAnglePacket(const String& packet, int* angles) {
   int count = 0;
   char* token = strtok(buffer, ",");
   while (token != NULL && count < WIFI_ANGLE_COUNT) {
-    angles[count++] = constrain(atoi(token), 0, 180);
+    angles[count] = clampAngle((ServoId)count, atoi(token));
+    count++;
     token = strtok(NULL, ",");
   }
 
   return count >= MAIN_SERVO_COUNT;
 }
 
-void applyWifiAngles(const int* angles) {
-  for (int i = 0; i < MAIN_SERVO_COUNT; i++) {
-    servos[i].write(angles[i]);
-    servoPos[i] = angles[i];
+void applyPoseAngles(const int* angles, const char* source) {
+  for (int i = 0; i < WIFI_ANGLE_COUNT; i++) {
+    writeServoSafe((ServoId)i, angles[i], source);
   }
-
-  wristPos = servoPos[5];
-  thumbRotate.write(angles[6]);
-  thumbRotPos = angles[6];
   wifiControlActive = true;
+  servoControlActive = true;
+  lastServoActivity = millis();
 }
 
-void processAxisCommand(const String& cmd) {
+void processAxisCommand(const String& cmd, const char* source) {
   int commaIndex = cmd.indexOf(',');
   if (commaIndex <= 0) {
     return;
   }
 
-  char axis = cmd[0];
-  int value = constrain(cmd.substring(commaIndex + 1).toInt(), 0, 180);
-  int fingerAngle = decodeFingerValue(value);
+  String servoToken = cmd.substring(0, commaIndex);
+  ServoId id = servoIdFromToken(servoToken);
+  String normalizedServoToken = normalizeServoToken(servoToken);
+  int requested = cmd.substring(commaIndex + 1).toInt();
 
-  // Debug: Print all received commands
-  Serial.print(F("Received cmd: "));
-  Serial.print(cmd);
-  Serial.print(F(" -> axis: "));
-  Serial.print(axis);
-  Serial.print(F(" value: "));
-  Serial.println(value);
-
-  // Add small delay to prevent servo jittering from rapid commands
-  static unsigned long lastServoCommand = 0;
-  if (millis() - lastServoCommand < 50) {  // Minimum 50ms between commands
+  if (id == SERVO_UNKNOWN) {
+    Serial.print(F("source="));
+    Serial.print(source);
+    Serial.print(F(" servo="));
+    Serial.print(servoToken);
+    Serial.print(F(" requested="));
+    Serial.print(requested);
+    Serial.println(F(" error=unknown_servo"));
     return;
   }
-  lastServoCommand = millis();
 
-  switch (axis) {
-    case 'T':
-      if (abs(fingerAngle - servoPos[0]) > 2) {  // Only move if change > 2 degrees
-        servos[0].write(fingerAngle);
-        servoPos[0] = fingerAngle;
-      }
-      break;
-
-    case 'I':
-      // Special debug for index finger
-      Serial.print(F("Processing index: angle="));
-      Serial.print(fingerAngle);
-      Serial.print(F(", current="));
-      Serial.println(servoPos[1]);
-      
-      if (abs(fingerAngle - servoPos[1]) > 1) {  // Reduced threshold for testing
-        Serial.print(F("Moving index to: "));
-        Serial.println(fingerAngle);
-        servos[1].write(fingerAngle);
-        servoPos[1] = fingerAngle;
-      } else {
-        Serial.println(F("Index change too small, skipping"));
-      }
-      break;
-
-    case 'M':
-      if (abs(fingerAngle - servoPos[2]) > 2) {  // Only move if change > 2 degrees
-        servos[2].write(fingerAngle);
-        servoPos[2] = fingerAngle;
-      }
-      break;
-
-    case 'R':
-      if (abs(fingerAngle - servoPos[3]) > 2) {  // Only move if change > 2 degrees
-        servos[3].write(fingerAngle);
-        servoPos[3] = fingerAngle;
-      }
-      break;
-
-    case 'K':
-    case 'P':
-      if (abs(fingerAngle - servoPos[4]) > 2) {  // Only move if change > 2 degrees
-        servos[4].write(fingerAngle);
-        servoPos[4] = fingerAngle;
-      }
-      break;
-
-    case 'W':
-      if (abs(value - servoPos[5]) > 2) {  // Only move if change > 2 degrees
-        servos[5].write(value);
-        servoPos[5] = value;
-        wristPos = value;
-      }
-      break;
-
-    case 'O':
-      value = constrain(value, 90, 180);
-      if (abs(value - thumbRotPos) > 2) {  // Only move if change > 2 degrees
-        thumbRotate.write(value);
-        thumbRotPos = value;
-      }
-      break;
-
-    case 'E':
-      if (abs(value - elbowPos) > 2) {  // Only move if change > 2 degrees
-        elbow.write(value);
-        elbowPos = value;
-      }
-      break;
-
-    default:
-      Serial.println(F("Invalid axis command"));
-      return;
-  }
-
+  bool legacyBinaryFingerCommand = normalizedServoToken.length() == 1 && isFingerServo(id);
+  int value = legacyBinaryFingerCommand ? decodeFingerValue(requested) : requested;
+  writeServoSafe(id, value, source);
   wifiControlActive = false;
   lastDataTime = millis();
   servoControlActive = true;  // Mark that servo control is active
@@ -578,13 +650,13 @@ void blynkIcuAlarmSound() {
   if (millis() - lastBlynkAlarm > 1000) {
     lastBlynkAlarm = millis();
 
-    ledcWriteTone(BUZZER_LEDC_CHANNEL, 1800);
+    startBuzzerTone(1800);
     blynkAlarmOn = true;
     blynkAlarmStart = millis();
   }
 
   if (blynkAlarmOn && millis() - blynkAlarmStart > 80) {
-    ledcWriteTone(BUZZER_LEDC_CHANNEL, 0);
+    stopBuzzerTone();
     blynkAlarmOn = false;
   }
 }
@@ -596,13 +668,13 @@ void blynkNormalBeep(int bpm) {
   if (millis() - lastBlynkBeat > interval) {
     lastBlynkBeat = millis();
 
-    ledcWriteTone(BUZZER_LEDC_CHANNEL, 2200);
+    startBuzzerTone(2200);
     blynkBeatOn = true;
     blynkBeatStart = millis();
   }
 
   if (blynkBeatOn && millis() - blynkBeatStart > 50) {
-    ledcWriteTone(BUZZER_LEDC_CHANNEL, 0);
+    stopBuzzerTone();
     blynkBeatOn = false;
   }
 }
@@ -615,28 +687,23 @@ void processShortcutCommand(const String& cmd) {
   } else if (cmd == "T") {
     tripodGrip();
   } else if (cmd == "ER") {
-    smoothMove(elbow, elbowPos, 0);
+    smoothMove(SERVO_ELBOW, 0, "preset");
   } else if (cmd == "EH") {
-    smoothMove(elbow, elbowPos, 90);
+    smoothMove(SERVO_ELBOW, 90, "preset");
   } else if (cmd == "EF") {
-    smoothMove(elbow, elbowPos, 180);
+    smoothMove(SERVO_ELBOW, 180, "preset");
   } else if (cmd == "WR") {
-    smoothMove(servos[5], wristPos, 0);
-    servoPos[5] = wristPos;
+    smoothMove(SERVO_WRIST, 0, "preset");
   } else if (cmd == "WH") {
-    smoothMove(servos[5], wristPos, 90);
-    servoPos[5] = wristPos;
+    smoothMove(SERVO_WRIST, 90, "preset");
   } else if (cmd == "WF") {
-    smoothMove(servos[5], wristPos, 180);
-    servoPos[5] = wristPos;
+    smoothMove(SERVO_WRIST, 180, "preset");
   } else if (cmd == "TO") {
-    thumbRotate.write(THUMB_OPEN);
-    thumbRotPos = THUMB_OPEN;
+    writeServoSafe(SERVO_THUMB_ROTATE, THUMB_ROTATE_OPEN, "preset", -1, true, true);
   } else if (cmd == "TC") {
-    thumbRotate.write(THUMB_CLOSE);
-    thumbRotPos = THUMB_CLOSE;
+    writeServoSafe(SERVO_THUMB_ROTATE, THUMB_ROTATE_CLOSE, "preset", -1, true, true);
   } else if (cmd.startsWith("E:")) {
-    smoothMove(elbow, elbowPos, cmd.substring(2).toInt());
+    smoothMove(SERVO_ELBOW, cmd.substring(2).toInt(), "preset");
   } else {
     Serial.println(F("Invalid command"));
     return;
@@ -644,11 +711,209 @@ void processShortcutCommand(const String& cmd) {
 
   wifiControlActive = false;
   lastDataTime = millis();
+  servoControlActive = true;
+  lastServoActivity = millis();
+}
+
+String normalizeDeviceName(String name);
+
+void saveDeviceName(String name) {
+  name.trim();
+
+  if (name.length() == 0) {
+    Serial.println(F("NAME,MISSING"));
+    return;
+  }
+
+  String normalized = normalizeDeviceName(name);
+
+  if (!preferences.begin("device", false)) {
+    Serial.println(F("NAME,ERROR"));
+    return;
+  }
+
+  preferences.putString("name", normalized);
+  preferences.end();
+  deviceName = normalized;
+
+  Serial.print(F("NAME,SAVED,"));
+  Serial.println(deviceName);
+}
+
+String normalizeDeviceName(String name) {
+  name.trim();
+  String normalized = "";
+
+  for (size_t i = 0; i < name.length() && normalized.length() < 31; i++) {
+    char c = name[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+      normalized += c;
+    } else if (c == '_' || c == ' ') {
+      normalized += '-';
+    }
+  }
+
+  if (normalized.length() == 0) {
+    normalized = "BlackNox-Hand";
+  }
+
+  return normalized;
+}
+
+bool processDeviceNameCommand(const String& cmd) {
+  if (!cmd.startsWith("NAME:")) {
+    return false;
+  }
+
+  saveDeviceName(cmd.substring(5));
+  return true;
+}
+
+void fillCurrentAngles(int* angles) {
+  for (int i = 0; i < MAIN_SERVO_COUNT; i++) {
+    angles[i] = servoPos[i];
+  }
+  angles[6] = thumbRotPos;
+  angles[7] = elbowPos;
+}
+
+bool processPoseCommand(const String& cmd, bool wirelessControl) {
+  String packet = cmd;
+  if (cmd.startsWith("POSE,")) {
+    packet = "<" + cmd.substring(5) + ">";
+  }
+
+  int angles[WIFI_ANGLE_COUNT];
+  fillCurrentAngles(angles);
+
+  if (!parseAnglePacket(packet, angles)) {
+    return false;
+  }
+
+  applyPoseAngles(angles, wirelessControl ? "wifi_pose" : "serial_pose");
+  wifiControlActive = wirelessControl;
+  lastDataTime = millis();
+  return true;
+}
+
+void saveWifiCredentials(String ssid, String pass) {
+  ssid.trim();
+
+  if (ssid.length() == 0) {
+    Serial.println(F("WIFI,MISSING"));
+    return;
+  }
+
+  if (!preferences.begin("wifi", false)) {
+    Serial.println(F("WIFI,ERROR"));
+    return;
+  }
+
+  preferences.putString("ssid", ssid);
+  preferences.putString("pass", pass);
+  preferences.putBool("enabled", true);
+  preferences.end();
+
+  Serial.print(F("WIFI,SAVED,"));
+  Serial.println(ssid);
+}
+
+void setWifiAutoConnectEnabled(bool enabled) {
+  if (!preferences.begin("wifi", false)) {
+    Serial.println(F("WIFI,ERROR"));
+    return;
+  }
+
+  preferences.putBool("enabled", enabled);
+  preferences.end();
+}
+
+void turnWifiOff() {
+  wifiEnabled = false;
+  wifiControlActive = false;
+  lastDataTime = millis();
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+}
+
+bool processWifiModeCommand(const String& cmd, bool wireless, WiFiClient* client = nullptr) {
+  if (cmd == "WIFI:OFF" || cmd == "WIFI:DISABLE") {
+    setWifiAutoConnectEnabled(false);
+    if (wireless && client) {
+      client->println(F("WIFI,DISABLED"));
+      client->flush();
+      delay(50);
+    } else {
+      Serial.println(F("WIFI,DISABLED"));
+    }
+    turnWifiOff();
+    return true;
+  }
+
+  return false;
+}
+
+bool processWifiSetupCommand(const String& cmd) {
+  if (processWifiModeCommand(cmd, false)) {
+    return true;
+  }
+
+  if (cmd.startsWith("SSID:")) {
+    int separatorIndex = cmd.indexOf(" PASS:");
+    if (separatorIndex <= 5) {
+      Serial.println(F("WIFI,ERROR"));
+      return true;
+    }
+
+    String ssid = cmd.substring(5, separatorIndex);
+    String pass = cmd.substring(separatorIndex + 6);
+    saveWifiCredentials(ssid, pass);
+    return true;
+  }
+
+  if (cmd.startsWith("WIFI:")) {
+    int secondColon = cmd.indexOf(':', 5);
+    if (secondColon <= 5) {
+      Serial.println(F("WIFI,ERROR"));
+      return true;
+    }
+
+    String ssid = cmd.substring(5, secondColon);
+    String pass = cmd.substring(secondColon + 1);
+    saveWifiCredentials(ssid, pass);
+    return true;
+  }
+
+  return false;
 }
 
 void processSerialLine(String cmd) {
   cmd.trim();
   if (cmd.length() == 0) {
+    return;
+  }
+
+  if (processWifiSetupCommand(cmd)) {
+    return;
+  }
+
+  if (cmd == "REBOOT" || cmd == "RESET") {
+    Serial.println(F("REBOOTING"));
+    delay(150);
+    ESP.restart();
+    return;
+  }
+
+  if (processDeviceNameCommand(cmd)) {
+    return;
+  }
+
+  if (cmd.startsWith("POSE,") || cmd.startsWith("<")) {
+    if (processPoseCommand(cmd, false)) {
+      Serial.println(F("POSE,OK"));
+    } else {
+      Serial.println(F("POSE,ERROR"));
+    }
     return;
   }
 
@@ -664,18 +929,14 @@ void processSerialLine(String cmd) {
       ssid.toCharArray(blynkSSID, sizeof(blynkSSID));
       pass.toCharArray(blynkPass, sizeof(blynkPass));
 
-      Serial.print(F("Blynk WiFi set to: "));
-      Serial.print(ssid);
-      Serial.print(F(" / "));
-      Serial.println(pass);
-
       // Save to preferences
       preferences.begin("blynk", false);
       preferences.putString("ssid", ssid);
       preferences.putString("pass", pass);
       preferences.end();
 
-      Serial.println(F("Blynk credentials saved. Reboot to connect."));
+      Serial.print(F("BLYNK,SAVED,"));
+      Serial.println(ssid);
     } else {
       Serial.println(F("Invalid Blynk format. Use: BLYNK:ssid:password"));
     }
@@ -703,11 +964,73 @@ void processSerialLine(String cmd) {
   }
 
   if (cmd.indexOf(',') != -1) {
-    processAxisCommand(cmd);
+    processAxisCommand(cmd, "serial");
     return;
   }
 
   processShortcutCommand(cmd);
+}
+
+void processWirelessLine(String data, WiFiClient& client) {
+  data.trim();
+  if (data.length() == 0) {
+    client.println(F("EMPTY"));
+    return;
+  }
+
+  if (processWifiModeCommand(data, true, &client)) {
+    return;
+  }
+
+  if (data == "PING" || data == "INFO") {
+    client.print(F("PONG,"));
+    client.print(deviceName);
+    client.print(F(","));
+    client.println(WiFi.localIP());
+    return;
+  }
+
+  if (data == "REBOOT" || data == "RESET") {
+    client.println(F("REBOOTING"));
+    client.flush();
+    delay(150);
+    ESP.restart();
+    return;
+  }
+
+  if (data.startsWith("NAME:")) {
+    String name = data.substring(5);
+    name.trim();
+    if (name.length() == 0) {
+      client.println(F("NAME,MISSING"));
+      return;
+    }
+
+    saveDeviceName(name);
+    client.print(F("NAME,SAVED,"));
+    client.println(deviceName);
+    return;
+  }
+
+  if (data.startsWith("POSE,") || data.startsWith("<")) {
+    if (processPoseCommand(data, true)) {
+      client.println(F("POSE,OK"));
+    } else {
+      client.println(F("POSE,ERROR"));
+    }
+    return;
+  }
+
+  if (data.indexOf(',') != -1) {
+    processAxisCommand(data, "wifi");
+    wifiControlActive = true;
+    lastDataTime = millis();
+    client.println(F("AXIS,OK"));
+    return;
+  }
+
+  processShortcutCommand(data);
+  client.println(F("CMD,OK"));
 }
 
 void setup() {
@@ -722,7 +1045,8 @@ void setup() {
 
   for (int i = 0; i < MAIN_SERVO_COUNT; i++) {
     servos[i].attach(servoPins[i], 500, 2400);  // Min 500us, Max 2400us for better stability
-    servos[i].write(90);
+    int startupAngle = i < 5 ? 0 : 90;
+    writeServoSafe((ServoId)i, startupAngle, "startup", 0, true, true);
     Serial.print(F("Attached servo "));
     Serial.print(i);
     Serial.print(F(" to pin "));
@@ -731,12 +1055,11 @@ void setup() {
   }
 
   thumbRotate.attach(THUMB_ROTATE_PIN, 500, 2400);
-  thumbRotate.write(THUMB_OPEN);
-  thumbRotPos = THUMB_OPEN;
+  writeServoSafe(SERVO_THUMB_ROTATE, THUMB_ROTATE_OPEN, "startup", 0, true, true);
   Serial.println(F("Attached thumb rotate servo"));
 
   elbow.attach(ELBOW_PIN, 500, 2400);
-  elbow.write(elbowPos);
+  writeServoSafe(SERVO_ELBOW, elbowPos, "startup", 0, true, true);
   Serial.println(F("Attached elbow servo"));
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
@@ -752,9 +1075,17 @@ void setup() {
     Serial.println(F("MAX30102 initialization failed. Health reports will stay at 0."));
   }
 
+  preferences.begin("device", false);
+  deviceName = normalizeDeviceName(preferences.getString("name", deviceName));
+  preferences.end();
+  Serial.print(F("Device name: "));
+  Serial.println(deviceName);
+
   preferences.begin("wifi", false);
   String ssid = preferences.getString("ssid", "");
   String pass = preferences.getString("pass", "");
+  bool wifiAutoConnectEnabled = preferences.getBool("enabled", true);
+  preferences.end();
 
   // Load Blynk credentials
   preferences.begin("blynk", false);
@@ -764,33 +1095,52 @@ void setup() {
   blynkPassStr.toCharArray(blynkPass, sizeof(blynkPass));
   preferences.end();
 
-  if (ssid.length() > 0) {
+  if (wifiAutoConnectEnabled && ssid.length() > 0) {
+    WiFi.setHostname(deviceName.c_str());
+    WiFi.mode(WIFI_STA);
     WiFi.begin(ssid.c_str(), pass.c_str());
     Serial.print(F("Connecting to WiFi..."));
-    while (WiFi.status() != WL_CONNECTED) {
+    unsigned long wifiStartMs = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - wifiStartMs) < wifiConnectTimeoutMs) {
       delay(500);
       digitalWrite(2, !digitalRead(2));
     }
 
-    digitalWrite(2, HIGH);
-    Serial.println(F("Connected!"));
-    Serial.print(F("IP Address: "));
-    Serial.println(WiFi.localIP());
+    if (WiFi.status() == WL_CONNECTED) {
+      digitalWrite(2, HIGH);
+      Serial.println(F("Connected!"));
+      Serial.print(F("IP Address: "));
+      Serial.println(WiFi.localIP());
 
-    server.begin();
-    wifiEnabled = true;
-    Serial.println(F("TCP server started on port 8080"));
+      server.begin();
+      wifiEnabled = true;
+      Serial.println(F("TCP server started on port 8080"));
+    } else {
+      WiFi.disconnect(true, false);
+      WiFi.mode(WIFI_OFF);
+      digitalWrite(2, HIGH);
+      wifiEnabled = false;
+      Serial.println(F("WIFI,FAILED"));
+      Serial.println(F("WiFi connection timed out. Starting in serial-only mode."));
+    }
   } else {
     digitalWrite(2, HIGH);
-    Serial.println(F("No WiFi credentials found. Starting in serial-only mode."));
+    wifiEnabled = false;
+    if (!wifiAutoConnectEnabled) {
+      Serial.println(F("WiFi auto-connect disabled. Starting in serial-only mode."));
+    } else {
+      Serial.println(F("No WiFi credentials found. Starting in serial-only mode."));
+    }
   }
 
   // Initialize Blynk if credentials are set
-  if (strlen(blynkSSID) > 0 && strlen(blynkPass) > 0) {
+  if (wifiEnabled && strlen(blynkSSID) > 0 && strlen(blynkPass) > 0) {
     Serial.println(F("Initializing Blynk..."));
     Blynk.begin(BLYNK_AUTH_TOKEN, blynkSSID, blynkPass);
     blynkEnabled = true;
     Serial.println(F("Blynk initialized"));
+  } else if (!wifiEnabled) {
+    Serial.println(F("Blynk skipped because WiFi is offline."));
   }
 
   openHand();
@@ -862,29 +1212,7 @@ void loop() {
     WiFiClient client = server.available();
     if (client) {
       String data = client.readStringUntil('\n');
-      data.trim();
-
-      if (data.length() > 0) {
-        int angles[WIFI_ANGLE_COUNT] = {
-          servoPos[0],
-          servoPos[1],
-          servoPos[2],
-          servoPos[3],
-          servoPos[4],
-          servoPos[5],
-          thumbRotPos
-        };
-
-        if (parseAnglePacket(data, angles)) {
-          applyWifiAngles(angles);
-          lastDataTime = millis();
-          Serial.print(F("Angles updated: "));
-          Serial.println(data);
-        } else {
-          Serial.println(F("Invalid WiFi packet"));
-        }
-      }
-
+      processWirelessLine(data, client);
       client.stop();
     }
   }
@@ -941,7 +1269,7 @@ void loop() {
         if (manualBuzzer) {
           blynkNormalBeep((int)bpm);
         } else {
-          ledcWriteTone(BUZZER_LEDC_CHANNEL, 0);
+          stopBuzzerTone();
         }
       }
     }
