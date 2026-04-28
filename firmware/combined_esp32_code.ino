@@ -19,8 +19,11 @@ char pass[] = "1234567890";
 MAX30105 particleSensor;
 
 // Buzzer
+#define ENABLE_BUZZER 0
 const int buzzer = 19;
-const int channel = 0;
+const int channel = 14;
+bool buzzerEnabled = (ENABLE_BUZZER != 0);
+bool buzzerPwmAttached = false;
 
 // Servos
 // Keep this sketch aligned with the main 8-axis app pin map.
@@ -117,6 +120,20 @@ int decodeFingerValue(int rawValue) {
   return constrain(rawValue, 0, 180);
 }
 
+int decodeBinaryValueForServo(ServoId id, int rawValue) {
+  if (id == SERVO_THUMB_ROTATE) {
+    return rawValue ? 180 : 90;
+  }
+  if (id == SERVO_THUMB ||
+      id == SERVO_INDEX ||
+      id == SERVO_MIDDLE ||
+      id == SERVO_RING ||
+      id == SERVO_PINKY) {
+    return rawValue ? 180 : 0;
+  }
+  return rawValue;
+}
+
 const char* servoNameForId(ServoId id) {
   switch (id) {
     case SERVO_THUMB: return "thumb";
@@ -166,6 +183,10 @@ int clampAngle(ServoId id, int angle) {
   return constrain(angle, 0, 180);
 }
 
+int clampAngle(const String& servoName, int angle) {
+  return clampAngle(servoIdFromToken(servoName), angle);
+}
+
 int defaultDeadbandForServo(ServoId id) {
   return 0;
 }
@@ -210,6 +231,74 @@ bool writeServoSafe(ServoId id, int requested, const char* source, bool force = 
   return true;
 }
 
+bool writeServoSafe(const String& servoName, int requested, const char* source, bool force = false) {
+  return writeServoSafe(servoIdFromToken(servoName), requested, source, force);
+}
+
+void configureBuzzerPwm() {
+#if ENABLE_BUZZER
+  ledcSetup(channel, 2000, 8);
+  ledcAttachPin(buzzer, channel);
+  ledcWrite(channel, 0);
+  buzzerPwmAttached = true;
+#else
+  buzzerEnabled = false;
+  buzzerPwmAttached = false;
+  Serial.println("BUZZER,DISABLED_BY_CONFIG");
+#endif
+}
+
+void startBuzzerTone(uint32_t frequencyHz) {
+#if ENABLE_BUZZER
+  if (!buzzerEnabled || !buzzerPwmAttached) {
+    return;
+  }
+  ledcWriteTone(channel, frequencyHz);
+#else
+  (void)frequencyHz;
+#endif
+}
+
+void stopBuzzerTone() {
+#if ENABLE_BUZZER
+  if (!buzzerPwmAttached) {
+    return;
+  }
+  ledcWriteTone(channel, 0);
+#endif
+}
+
+void setBuzzerEnabled(bool enabled) {
+#if ENABLE_BUZZER
+  buzzerEnabled = enabled;
+  stopBuzzerTone();
+  Serial.println(enabled ? "BUZZER,ON" : "BUZZER,OFF");
+#else
+  (void)enabled;
+  buzzerEnabled = false;
+  Serial.println("BUZZER,OFF");
+#endif
+}
+
+void runThumbIndexTest() {
+  const int steps[] = {0, 30, 60, 90, 120, 150, 180, 150, 120, 90, 60, 30, 0};
+  const size_t stepCount = sizeof(steps) / sizeof(steps[0]);
+  for (size_t i = 0; i < stepCount; i++) {
+    writeServoSafe(SERVO_THUMB, steps[i], "test", true);
+    writeServoSafe(SERVO_INDEX, steps[i], "test", true);
+    delay(180);
+  }
+}
+
+void runThumbRotateTest() {
+  const int steps[] = {90, 120, 150, 180, 150, 120, 90};
+  const size_t stepCount = sizeof(steps) / sizeof(steps[0]);
+  for (size_t i = 0; i < stepCount; i++) {
+    writeServoSafe(SERVO_THUMB_ROTATE, steps[i], "test", true);
+    delay(220);
+  }
+}
+
 // 🔘 Button (V3)
 BLYNK_WRITE(V3) {
   manualBuzzer = param.asInt();
@@ -220,13 +309,13 @@ void icuAlarmSound() {
   if (millis() - lastAlarm > 1000) {
     lastAlarm = millis();
 
-    ledcWriteTone(channel, 1800);
+    startBuzzerTone(1800);
     alarmOn = true;
     alarmStart = millis();
   }
 
   if (alarmOn && millis() - alarmStart > 80) {
-    ledcWriteTone(channel, 0);
+    stopBuzzerTone();
     alarmOn = false;
   }
 }
@@ -238,13 +327,13 @@ void normalBeep(int bpm) {
   if (millis() - lastBeat > interval) {
     lastBeat = millis();
 
-    ledcWriteTone(channel, 2200);
+    startBuzzerTone(2200);
     beatOn = true;
     beatStart = millis();
   }
 
   if (beatOn && millis() - beatStart > 50) {
-    ledcWriteTone(channel, 0);
+    stopBuzzerTone();
     beatOn = false;
   }
 }
@@ -269,9 +358,9 @@ void setup() {
   // Blynk connect
   Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
 
-  // Buzzer setup
-  ledcSetup(channel, 2000, 8);
-  ledcAttachPin(buzzer, channel);
+  // Buzzer setup is disabled by default so LEDC/PWM cannot fight servos.
+  configureBuzzerPwm();
+  stopBuzzerTone();
 
   // Sensor init
   if (!particleSensor.begin(Wire, I2C_SPEED_STANDARD)) {
@@ -301,6 +390,7 @@ void setup() {
   writeServoSafe(SERVO_WRIST, 90, "startup", true);
   writeServoSafe(SERVO_THUMB_ROTATE, 90, "startup", true);
   writeServoSafe(SERVO_ELBOW, 90, "startup", true);
+  setBuzzerEnabled(ENABLE_BUZZER != 0);
 
   Serial.println("System Ready...");
 }
@@ -316,14 +406,49 @@ void loop() {
 
     if (c == '\n') {
       serialBuffer.trim();
+      if (serialBuffer.length() == 0) {
+        serialBuffer = "";
+        continue;
+      }
+      Serial.print("RX=[");
+      Serial.print(serialBuffer);
+      Serial.println("]");
+      if (serialBuffer == "CALIBRATE_START") {
+        Serial.println("CALIBRATE,START,OK");
+        serialBuffer = "";
+        continue;
+      }
+      if (serialBuffer == "CALIBRATE_STOP") {
+        Serial.println("CALIBRATE,STOP,OK");
+        serialBuffer = "";
+        continue;
+      }
+      if (serialBuffer == "TEST_TI") {
+        runThumbIndexTest();
+        Serial.println("TEST_TI,OK");
+        serialBuffer = "";
+        continue;
+      }
+      if (serialBuffer == "TEST_ROTATE") {
+        runThumbRotateTest();
+        Serial.println("TEST_ROTATE,OK");
+        serialBuffer = "";
+        continue;
+      }
+      if (serialBuffer.startsWith("BZ,")) {
+        setBuzzerEnabled(serialBuffer.substring(3).toInt() != 0);
+        serialBuffer = "";
+        continue;
+      }
       int commaIndex = serialBuffer.indexOf(',');
       if (commaIndex > 0) {
         String servoToken = serialBuffer.substring(0, commaIndex);
-        String normalizedServoToken = normalizeServoToken(servoToken);
         ServoId id = servoIdFromToken(servoToken);
         int requested = serialBuffer.substring(commaIndex + 1).toInt();
-        bool legacyBinaryFingerCommand = normalizedServoToken.length() == 1 && isFingerServo(id);
-        int value = legacyBinaryFingerCommand ? decodeFingerValue(requested) : requested;
+        bool binaryServoStateCommand =
+            (isFingerServo(id) || id == SERVO_THUMB_ROTATE) &&
+            (requested == 0 || requested == 1);
+        int value = binaryServoStateCommand ? decodeBinaryValueForServo(id, requested) : requested;
         writeServoSafe(id, value, "serial");
         opencvRunning = true;
         lastSerialTime = millis();
@@ -386,7 +511,7 @@ void loop() {
       if (manualBuzzer && !opencvRunning) {
         normalBeep((int)bpm);
       } else {
-        ledcWriteTone(channel, 0);
+        stopBuzzerTone();
       }
     }
   }

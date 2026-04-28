@@ -204,7 +204,7 @@ class ServoSafetyController:
                     command=command,
                     source=source,
                     should_send=False,
-                    reason="unchanged",
+                    reason="duplicate",
                 )
 
             min_interval = self._min_interval_for(servo_id, source)

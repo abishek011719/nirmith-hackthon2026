@@ -45,6 +45,7 @@ class HandGestureController(QThread):
         }
         self.pending_finger_states = dict(self.prev_finger_states)
         self.pending_finger_counts = {name: 0 for name in self.prev_finger_states}
+        self.last_emitted_gesture = None
         
         # Control zone dimensions
         self.zone_x1 = 0
@@ -216,10 +217,34 @@ class HandGestureController(QThread):
             self.frame_signal.emit(pixmap)
 
             # Emit gesture data if available
-            if gesture_data:
+            if gesture_data and self._should_emit_gesture(gesture_data):
+                self.last_emitted_gesture = {
+                    "thumb_rotate_live": int(bool(gesture_data["thumb_rotate_live"])),
+                    "index": int(bool(gesture_data["index"])),
+                    "middle": int(bool(gesture_data["middle"])),
+                    "ring": int(bool(gesture_data["ring"])),
+                    "pinky": int(bool(gesture_data["pinky"])),
+                    "wrist": int(gesture_data["wrist"]),
+                }
                 self.gesture_signal.emit(gesture_data)
 
             self.msleep(50)  # ~20 FPS
+
+    def _should_emit_gesture(self, gesture_data):
+        current = {
+            "thumb_rotate_live": int(bool(gesture_data["thumb_rotate_live"])),
+            "index": int(bool(gesture_data["index"])),
+            "middle": int(bool(gesture_data["middle"])),
+            "ring": int(bool(gesture_data["ring"])),
+            "pinky": int(bool(gesture_data["pinky"])),
+            "wrist": int(gesture_data["wrist"]),
+        }
+        if self.last_emitted_gesture is None:
+            return True
+        for name in ("thumb_rotate_live", "index", "middle", "ring", "pinky"):
+            if current[name] != self.last_emitted_gesture.get(name):
+                return True
+        return abs(current["wrist"] - self.last_emitted_gesture.get("wrist", current["wrist"])) > 2
 
     def finger_closed(self, lm, tip, pip, margin=0.015, previous=0):
         tip_y = lm[tip].y

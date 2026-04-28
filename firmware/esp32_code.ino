@@ -100,14 +100,17 @@ const uint16_t ALERT_SILENCE_DURATION_MS = 220;
 const uint8_t BUZZER_PWM_RESOLUTION = 8;
 const int FIXED_BPM = 78;
 
+#define ENABLE_BUZZER 0
+
 #if !defined(ESP_ARDUINO_VERSION_MAJOR) || (ESP_ARDUINO_VERSION_MAJOR < 3)
-const uint8_t BUZZER_LEDC_CHANNEL = 0;
+const uint8_t BUZZER_LEDC_CHANNEL = 14;
 #endif
 
 bool sensorReady = false;
 bool fingerPresent = false;
 bool lastFingerPresent = false;
-bool buzzerEnabled = true;
+bool buzzerEnabled = (ENABLE_BUZZER != 0);
+bool buzzerPwmAttached = false;
 bool healthMonitoringEnabled = false;
 
 uint32_t lastIrValue = 0;
@@ -157,6 +160,20 @@ int decodeFingerValue(int rawValue) {
     return rawValue ? 180 : 0;
   }
   return constrain(rawValue, 0, 180);
+}
+
+int decodeBinaryValueForServo(ServoId id, int rawValue) {
+  if (id == SERVO_THUMB_ROTATE) {
+    return rawValue ? THUMB_ROTATE_CLOSE : THUMB_ROTATE_OPEN;
+  }
+  if (id == SERVO_THUMB ||
+      id == SERVO_INDEX ||
+      id == SERVO_MIDDLE ||
+      id == SERVO_RING ||
+      id == SERVO_PINKY) {
+    return rawValue ? 180 : 0;
+  }
+  return rawValue;
 }
 
 const char* servoNameForId(ServoId id) {
@@ -313,6 +330,16 @@ bool writeServoSafe(
   return true;
 }
 
+bool writeServoSafe(
+    const String& servoName,
+    int requested,
+    const char* source,
+    int deadband = -1,
+    bool logResult = true,
+    bool force = false) {
+  return writeServoSafe(servoIdFromToken(servoName), requested, source, deadband, logResult, force);
+}
+
 bool initializeMax30102() {
   if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) {
     return false;
@@ -342,31 +369,52 @@ bool initializeMax30102() {
 }
 
 void configureBuzzerPwm() {
+#if ENABLE_BUZZER
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
   if (!ledcAttach(BUZZER_PIN, NORMAL_BEEP_FREQUENCY_HZ, BUZZER_PWM_RESOLUTION)) {
     Serial.println(F("Warning: ledcAttach failed for buzzer"));
+  } else {
+    buzzerPwmAttached = true;
   }
 #else
   ledcSetup(BUZZER_LEDC_CHANNEL, NORMAL_BEEP_FREQUENCY_HZ, BUZZER_PWM_RESOLUTION);
   ledcAttachPin(BUZZER_PIN, BUZZER_LEDC_CHANNEL);
   ledcWrite(BUZZER_LEDC_CHANNEL, 0);
+  buzzerPwmAttached = true;
+#endif
+#else
+  buzzerPwmAttached = false;
+  buzzerEnabled = false;
+  Serial.println(F("BUZZER,DISABLED_BY_CONFIG"));
 #endif
 }
 
 void startBuzzerTone(uint32_t frequencyHz) {
+#if ENABLE_BUZZER
+  if (!buzzerEnabled || !buzzerPwmAttached) {
+    return;
+  }
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
   ledcWriteTone(BUZZER_PIN, frequencyHz);
 #else
   ledcWriteTone(BUZZER_LEDC_CHANNEL, frequencyHz);
   ledcWrite(BUZZER_LEDC_CHANNEL, 128);
 #endif
+#else
+  (void)frequencyHz;
+#endif
 }
 
 void stopBuzzerTone() {
+#if ENABLE_BUZZER
+  if (!buzzerPwmAttached) {
+    return;
+  }
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
   ledcWriteTone(BUZZER_PIN, 0);
 #else
   ledcWrite(BUZZER_LEDC_CHANNEL, 0);
+#endif
 #endif
 }
 
@@ -377,6 +425,7 @@ void resetAlertPattern() {
 }
 
 void setBuzzerEnabled(bool enabled) {
+#if ENABLE_BUZZER
   buzzerEnabled = enabled;
   stopBuzzerTone();
   normalBeepActive = false;
@@ -386,6 +435,13 @@ void setBuzzerEnabled(bool enabled) {
   // if (bluetoothEnabled && SerialBT.connected()) {
   //   SerialBT.println(enabled ? F("BUZZER,ON") : F("BUZZER,OFF"));
   // }
+#else
+  (void)enabled;
+  buzzerEnabled = false;
+  normalBeepActive = false;
+  lastFingerPresent = fingerPresent;
+  Serial.println(F("BUZZER,OFF"));
+#endif
 }
 
 void updateFingerState() {
@@ -609,6 +665,25 @@ void applyPoseAngles(const int* angles, const char* source) {
   lastServoActivity = millis();
 }
 
+void runThumbIndexTest() {
+  const int steps[] = {0, 30, 60, 90, 120, 150, 180, 150, 120, 90, 60, 30, 0};
+  const size_t stepCount = sizeof(steps) / sizeof(steps[0]);
+  for (size_t i = 0; i < stepCount; i++) {
+    writeServoSafe(SERVO_THUMB, steps[i], "test", 0, true, true);
+    writeServoSafe(SERVO_INDEX, steps[i], "test", 0, true, true);
+    delay(180);
+  }
+}
+
+void runThumbRotateTest() {
+  const int steps[] = {90, 120, 150, 180, 150, 120, 90};
+  const size_t stepCount = sizeof(steps) / sizeof(steps[0]);
+  for (size_t i = 0; i < stepCount; i++) {
+    writeServoSafe(SERVO_THUMB_ROTATE, steps[i], "test", 0, true, true);
+    delay(220);
+  }
+}
+
 void processAxisCommand(const String& cmd, const char* source) {
   int commaIndex = cmd.indexOf(',');
   if (commaIndex <= 0) {
@@ -617,7 +692,6 @@ void processAxisCommand(const String& cmd, const char* source) {
 
   String servoToken = cmd.substring(0, commaIndex);
   ServoId id = servoIdFromToken(servoToken);
-  String normalizedServoToken = normalizeServoToken(servoToken);
   int requested = cmd.substring(commaIndex + 1).toInt();
 
   if (id == SERVO_UNKNOWN) {
@@ -631,8 +705,10 @@ void processAxisCommand(const String& cmd, const char* source) {
     return;
   }
 
-  bool legacyBinaryFingerCommand = normalizedServoToken.length() == 1 && isFingerServo(id);
-  int value = legacyBinaryFingerCommand ? decodeFingerValue(requested) : requested;
+  bool binaryServoStateCommand =
+      (isFingerServo(id) || id == SERVO_THUMB_ROTATE) &&
+      (requested == 0 || requested == 1);
+  int value = binaryServoStateCommand ? decodeBinaryValueForServo(id, requested) : requested;
   writeServoSafe(id, value, source);
   wifiControlActive = false;
   lastDataTime = millis();
@@ -893,6 +969,10 @@ void processSerialLine(String cmd) {
     return;
   }
 
+  Serial.print(F("RX=["));
+  Serial.print(cmd);
+  Serial.println(F("]"));
+
   if (processWifiSetupCommand(cmd)) {
     return;
   }
@@ -901,6 +981,28 @@ void processSerialLine(String cmd) {
     Serial.println(F("REBOOTING"));
     delay(150);
     ESP.restart();
+    return;
+  }
+
+  if (cmd == "CALIBRATE_START") {
+    Serial.println(F("CALIBRATE,START,OK"));
+    return;
+  }
+
+  if (cmd == "CALIBRATE_STOP") {
+    Serial.println(F("CALIBRATE,STOP,OK"));
+    return;
+  }
+
+  if (cmd == "TEST_TI") {
+    runThumbIndexTest();
+    Serial.println(F("TEST_TI,OK"));
+    return;
+  }
+
+  if (cmd == "TEST_ROTATE") {
+    runThumbRotateTest();
+    Serial.println(F("TEST_ROTATE,OK"));
     return;
   }
 
@@ -995,6 +1097,34 @@ void processWirelessLine(String data, WiFiClient& client) {
     client.flush();
     delay(150);
     ESP.restart();
+    return;
+  }
+
+  if (data == "CALIBRATE_START") {
+    client.println(F("CALIBRATE,START,OK"));
+    return;
+  }
+
+  if (data == "CALIBRATE_STOP") {
+    client.println(F("CALIBRATE,STOP,OK"));
+    return;
+  }
+
+  if (data == "TEST_TI") {
+    runThumbIndexTest();
+    client.println(F("TEST_TI,OK"));
+    return;
+  }
+
+  if (data == "TEST_ROTATE") {
+    runThumbRotateTest();
+    client.println(F("TEST_ROTATE,OK"));
+    return;
+  }
+
+  if (data.startsWith("BZ,")) {
+    setBuzzerEnabled(data.substring(3).toInt() != 0);
+    client.println(buzzerEnabled ? F("BUZZER,ON") : F("BUZZER,OFF"));
     return;
   }
 
@@ -1149,7 +1279,7 @@ void setup() {
   lastReportMs = millis();
   nextNormalBeepMs = millis();
   alertPhaseStartMs = millis();
-  setBuzzerEnabled(true);
+  setBuzzerEnabled(ENABLE_BUZZER != 0);
 }
 
 void loop() {

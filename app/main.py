@@ -1,5 +1,6 @@
 import sys
 import os
+from collections import deque
 from datetime import datetime
 from time import monotonic
 
@@ -22,13 +23,17 @@ from modules.servo_control import (
     SERVO_ORDER,
     VISION_SERVOS,
     ServoSafetyController,
+    normalize_servo_name,
 )
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QSettings, Qt, QTimer
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QApplication,
+    QAction,
+    QCheckBox,
     QComboBox,
+    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -44,6 +49,8 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from modules.calibration import SelfSyncCalibrationConfig, SelfSyncCalibrationController
 
 
 class MainWindow(QMainWindow):
@@ -62,14 +69,17 @@ class MainWindow(QMainWindow):
         self.metric_labels = {}
         self.slider_value_labels = []
         self.sliders = []
+        self.manual_control_widgets = []
         self.last_auto_log_ts = 0.0
         self.last_gesture_log_ts = 0.0
+        self.index_command_times = deque()
+        self.last_index_rate_log_ts = 0.0
         self.active_motion_source = None
         self.last_vision_states = {}
         self.health_bpm = 0
         self.health_spo2 = 0
         self.finger_present = False
-        self.buzzer_enabled = True
+        self.buzzer_enabled = False
         self.health_live_enabled = False
         self.show_mode_active = False
         self.show_mode_step_index = 0
@@ -139,6 +149,35 @@ class MainWindow(QMainWindow):
         self.show_mode_timer = QTimer()
         self.show_mode_timer.setSingleShot(True)
         self.show_mode_timer.timeout.connect(self.advance_show_mode)
+        self.settings = QSettings("BlackNox", "ProstheticStudio")
+        self.calibration_config = SelfSyncCalibrationConfig()
+        self.calibration_config.enabled_on_startup = self.settings.value(
+            "calibration/ask_on_startup",
+            self.calibration_config.enabled_on_startup,
+            type=bool,
+        )
+        self.calibration_config.include_normal_thumb_in_calibration = self.settings.value(
+            "calibration/include_normal_thumb",
+            self.calibration_config.include_normal_thumb_in_calibration,
+            type=bool,
+        )
+        self.calibration_config.include_wrist_elbow = self.settings.value(
+            "calibration/include_wrist_elbow",
+            self.calibration_config.include_wrist_elbow,
+            type=bool,
+        )
+        self.calibration_controller = SelfSyncCalibrationController(
+            send_servo_command=self.send_calibration_servo_command,
+            add_log=self.add_log,
+            status_callback=self.update_calibration_status,
+            report_callback=self.show_calibration_report,
+            confirmation_callback=self.ask_user_obstruction_confirmation,
+            camera_check_callback=self.check_obstruction_with_camera,
+            get_last_angles_callback=self.get_last_servo_angles,
+            start_callback=self.on_calibration_started,
+            stop_callback=self.on_calibration_stopped,
+            config=self.calibration_config,
+        )
 
         self.setWindowTitle("BlackNox Prosthetic + Health Studio - Made by Abishek M.")
         self.setGeometry(90, 60, 1280, 860)
@@ -472,6 +511,7 @@ class MainWindow(QMainWindow):
         )
 
     def init_ui(self):
+        self.build_menu_bar()
         central = QWidget()
         outer_layout = QVBoxLayout(central)
         outer_layout.setContentsMargins(0, 0, 0, 0)
@@ -495,6 +535,12 @@ class MainWindow(QMainWindow):
         scroll.setWidget(root)
         outer_layout.addWidget(scroll)
         self.setCentralWidget(central)
+
+    def build_menu_bar(self):
+        tools_menu = self.menuBar().addMenu("Tools")
+        self.self_sync_calibration_action = QAction("Self Sync Calibration", self)
+        self.self_sync_calibration_action.triggered.connect(self.request_self_sync_calibration)
+        tools_menu.addAction(self.self_sync_calibration_action)
 
     def build_hero_card(self):
         hero = QFrame()
@@ -867,6 +913,7 @@ class MainWindow(QMainWindow):
 
             self.sliders.append(slider)
             self.slider_value_labels.append(value_label)
+            self.manual_control_widgets.append(slider)
             layout.addWidget(slider_card)
 
         action_row = QHBoxLayout()
@@ -879,10 +926,45 @@ class MainWindow(QMainWindow):
         self.style_button(open_btn, "ghost")
         open_btn.clicked.connect(lambda: self.send_serial_command("R", "Open Hand"))
 
+        self.self_sync_calibration_btn = QPushButton("Self Sync Calibration")
+        self.style_button(self.self_sync_calibration_btn, "primary")
+        self.self_sync_calibration_btn.clicked.connect(self.request_self_sync_calibration)
+
+        self.include_normal_thumb_calibration_check = QCheckBox("Include normal thumb")
+        self.include_normal_thumb_calibration_check.setChecked(
+            self.calibration_config.include_normal_thumb_in_calibration
+        )
+        self.include_wrist_elbow_calibration_check = QCheckBox("Include wrist/elbow")
+        self.include_wrist_elbow_calibration_check.setChecked(
+            self.calibration_config.include_wrist_elbow
+        )
+
         action_row.addWidget(neutral_btn)
         action_row.addWidget(open_btn)
+        action_row.addWidget(self.self_sync_calibration_btn)
+        action_row.addWidget(self.include_normal_thumb_calibration_check)
+        action_row.addWidget(self.include_wrist_elbow_calibration_check)
         action_row.addStretch()
         layout.addLayout(action_row)
+
+        self.calibration_report_label = QLabel("Self Sync Calibration has not run in this session.")
+        self.calibration_report_label.setObjectName("CardDescription")
+        self.calibration_report_label.setWordWrap(True)
+        self.calibration_status_label = QLabel("Calibration: Idle")
+        self.calibration_status_label.setObjectName("TelemetryValue")
+        self.calibration_status_label.setWordWrap(True)
+        layout.addWidget(self.calibration_status_label)
+        layout.addWidget(self.calibration_report_label)
+
+        self.manual_control_widgets.extend(
+            [
+                neutral_btn,
+                open_btn,
+                self.self_sync_calibration_btn,
+                self.include_normal_thumb_calibration_check,
+                self.include_wrist_elbow_calibration_check,
+            ]
+        )
         layout.addStretch()
         return tab
 
@@ -954,7 +1036,7 @@ class MainWindow(QMainWindow):
         side_card, side_layout = self.create_panel_card(
             "Tracking",
             "OpenCV Binary Control",
-            "This mode converts detected hand landmarks into 0/1 finger states plus binary thumb_rotate inside motion; normal thumb, wrist, and elbow stay alone.",
+            "This mode converts detected hand landmarks into finger states plus thumb_rotate state/angle; normal thumb is not sent.",
         )
 
         self.opencv_status_pill = self.create_status_pill("Idle", "warning")
@@ -1144,7 +1226,7 @@ class MainWindow(QMainWindow):
             "- thumb_rotate is always clamped to 90-180 degrees\n"
             "- Device name: NAME:your_device_name\n"
             "- Health monitor: HEALTH,1 start | HEALTH,0 stop | HEALTH? once\n"
-            "- Health reports: REPORT,bpm,spo2 | Buzzer: BZ,1 or BZ,0"
+            "- Health reports: REPORT,bpm,spo2 | Buzzer: BZ,1 or BZ,0; firmware default is muted"
         )
         notes.setObjectName("CardDescription")
         notes.setWordWrap(True)
@@ -1290,6 +1372,308 @@ class MainWindow(QMainWindow):
             f'<span style="color:#efe4ff;">{message}</span>'
         )
         self.last_action_value.setText(message)
+
+    def show_startup_calibration_prompt(self):
+        if not self.calibration_config.enabled_on_startup:
+            return
+
+        result = self.show_self_sync_calibration_dialog(startup=True)
+        if result["action"] == "run":
+            self.run_self_sync_calibration(
+                already_confirmed=True,
+                include_normal_thumb=result["include_thumb"],
+                include_wrist_elbow=result["include_wrist_elbow"],
+            )
+        elif result["action"] == "stop":
+            self.emergency_stop()
+        else:
+            self.add_log("Startup Self Sync Calibration skipped by user.", "info")
+            self.active_motion_source = None
+            self.update_dashboard()
+
+    def request_self_sync_calibration(self):
+        result = self.show_self_sync_calibration_dialog(startup=False)
+        if result["action"] == "run":
+            self.run_self_sync_calibration(
+                already_confirmed=True,
+                include_normal_thumb=result["include_thumb"],
+                include_wrist_elbow=result["include_wrist_elbow"],
+            )
+        elif result["action"] == "stop":
+            self.emergency_stop()
+        else:
+            self.add_log("Self Sync Calibration request skipped by user.", "info")
+
+    def save_calibration_preferences(self):
+        self.settings.setValue("calibration/ask_on_startup", self.calibration_config.enabled_on_startup)
+        self.settings.setValue(
+            "calibration/include_normal_thumb",
+            self.calibration_config.include_normal_thumb_in_calibration,
+        )
+        self.settings.setValue("calibration/include_wrist_elbow", self.calibration_config.include_wrist_elbow)
+
+    def show_self_sync_calibration_dialog(self, startup=False):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Self Sync Calibration")
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(12)
+
+        title = QLabel("Self Sync Calibration")
+        title.setObjectName("ServoName")
+        warning = QLabel(
+            "Make sure the prosthetic hand is not worn, fingers are clear, and nothing is blocking movement."
+        )
+        warning.setObjectName("CardDescription")
+        warning.setWordWrap(True)
+
+        serial_ready = self.is_serial_live()
+        serial_status = QLabel(
+            "Serial connected. Calibration can run over the primary USB serial route."
+            if serial_ready
+            else "Serial not connected. Connect ESP32 before calibration."
+        )
+        serial_status.setObjectName("TelemetryValue")
+        serial_status.setWordWrap(True)
+
+        ask_check = QCheckBox("Ask me on startup")
+        ask_check.setChecked(self.calibration_config.enabled_on_startup)
+        ask_check.setVisible(startup)
+
+        include_thumb_check = QCheckBox("Include normal thumb")
+        include_thumb_check.setChecked(
+            self.include_normal_thumb_calibration_check.isChecked()
+            if hasattr(self, "include_normal_thumb_calibration_check")
+            else self.calibration_config.include_normal_thumb_in_calibration
+        )
+        include_wrist_check = QCheckBox("Include wrist/elbow")
+        include_wrist_check.setChecked(
+            self.include_wrist_elbow_calibration_check.isChecked()
+            if hasattr(self, "include_wrist_elbow_calibration_check")
+            else self.calibration_config.include_wrist_elbow
+        )
+
+        button_row = QHBoxLayout()
+        button_row.setSpacing(10)
+        run_btn = QPushButton("Run Calibration")
+        self.style_button(run_btn, "primary")
+        run_btn.setEnabled(serial_ready)
+        skip_btn = QPushButton("Skip")
+        self.style_button(skip_btn, "ghost")
+        stop_btn = QPushButton("Emergency Stop")
+        self.style_button(stop_btn, "danger")
+        button_row.addWidget(run_btn)
+        button_row.addWidget(skip_btn)
+        button_row.addWidget(stop_btn)
+
+        result = {"action": "skip", "include_thumb": False, "include_wrist_elbow": False}
+
+        def finish(action):
+            result["action"] = action
+            result["include_thumb"] = include_thumb_check.isChecked()
+            result["include_wrist_elbow"] = include_wrist_check.isChecked()
+            self.calibration_config.enabled_on_startup = ask_check.isChecked()
+            self.calibration_config.include_normal_thumb_in_calibration = result["include_thumb"]
+            self.calibration_config.include_wrist_elbow = result["include_wrist_elbow"]
+            self.save_calibration_preferences()
+            if hasattr(self, "include_normal_thumb_calibration_check"):
+                self.include_normal_thumb_calibration_check.setChecked(result["include_thumb"])
+            if hasattr(self, "include_wrist_elbow_calibration_check"):
+                self.include_wrist_elbow_calibration_check.setChecked(result["include_wrist_elbow"])
+            dialog.accept()
+
+        run_btn.clicked.connect(lambda: finish("run"))
+        skip_btn.clicked.connect(lambda: finish("skip"))
+        stop_btn.clicked.connect(lambda: finish("stop"))
+
+        layout.addWidget(title)
+        layout.addWidget(warning)
+        layout.addWidget(serial_status)
+        layout.addWidget(ask_check)
+        layout.addWidget(include_thumb_check)
+        layout.addWidget(include_wrist_check)
+        layout.addLayout(button_row)
+
+        dialog.exec_()
+        return result
+
+    def run_self_sync_calibration(self, already_confirmed=False, include_normal_thumb=None, include_wrist_elbow=None):
+        if self.is_calibration_running():
+            self.add_log("Self Sync Calibration is already running.", "warning")
+            return
+
+        if not self.is_serial_live():
+            QMessageBox.warning(
+                self,
+                "Serial Required",
+                "Serial not connected. Connect ESP32 before calibration.",
+            )
+            self.add_log("Self Sync Calibration blocked: serial is not connected.", "error")
+            if hasattr(self, "calibration_status_label"):
+                self.calibration_status_label.setText("Calibration: Idle")
+            return
+
+        if self.calibration_config.require_confirmation and not already_confirmed:
+            self.request_self_sync_calibration()
+            return
+
+        include_thumb = (
+            include_normal_thumb
+            if include_normal_thumb is not None
+            else (
+                self.include_normal_thumb_calibration_check.isChecked()
+                if hasattr(self, "include_normal_thumb_calibration_check")
+                else self.calibration_config.include_normal_thumb_in_calibration
+            )
+        )
+        include_wrist_elbow = (
+            include_wrist_elbow
+            if include_wrist_elbow is not None
+            else (
+                self.include_wrist_elbow_calibration_check.isChecked()
+                if hasattr(self, "include_wrist_elbow_calibration_check")
+                else self.calibration_config.include_wrist_elbow
+            )
+        )
+
+        self.calibration_config.include_normal_thumb_in_calibration = bool(include_thumb)
+        self.calibration_config.include_wrist_elbow = bool(include_wrist_elbow)
+        self.save_calibration_preferences()
+        if hasattr(self, "control_route_combo"):
+            self.control_route_combo.setCurrentText("Serial")
+        self.calibration_report_label.setText("Self Sync Calibration is running.")
+        if hasattr(self, "calibration_status_label"):
+            self.calibration_status_label.setText("Calibration: Running slow pass")
+        started = self.calibration_controller.run_self_sync_calibration(
+            include_normal_thumb=include_thumb,
+            include_wrist_elbow=include_wrist_elbow,
+        )
+        if started:
+            self.update_dashboard()
+
+    def is_calibration_running(self):
+        return bool(
+            hasattr(self, "calibration_controller")
+            and self.calibration_controller
+            and self.calibration_controller.is_active()
+        )
+
+    def on_calibration_started(self):
+        if self.opencv_controller:
+            self.stop_opencv()
+        if self.gesture_controller:
+            self.stop_gesture()
+        if self.show_mode_timer.isActive():
+            self.show_mode_timer.stop()
+        self.show_mode_active = False
+        self.active_motion_source = "calibration"
+        self.set_calibration_controls_locked(True)
+        self.send_control_command("CALIBRATE_START", source="calibration", log=False)
+        self.safety_state_value.setText("Calibration owns servo control. Other movement modes are locked.")
+        if hasattr(self, "calibration_status_label"):
+            self.calibration_status_label.setText("Calibration: Running slow pass")
+        self.add_log("Self Sync Calibration owns servo control until completion or emergency stop.", "warning")
+        self.update_dashboard()
+
+    def on_calibration_stopped(self, aborted=False):
+        self.send_control_command("CALIBRATE_STOP", source="calibration", log=False)
+        self.active_motion_source = None
+        self.set_calibration_controls_locked(False)
+        if aborted:
+            self.safety_state_value.setText("Self Sync Calibration aborted. Inspect the hand before retrying.")
+            if hasattr(self, "calibration_report_label"):
+                self.calibration_report_label.setText("CALIBRATION_ABORTED. Inspect the hand before retrying.")
+            if hasattr(self, "calibration_status_label"):
+                self.calibration_status_label.setText("Calibration: Aborted")
+        else:
+            self.safety_state_value.setText("Self Sync Calibration finished. Hand returned to safe open positions.")
+            if hasattr(self, "calibration_status_label"):
+                self.calibration_status_label.setText("Calibration: Completed")
+        self.update_dashboard()
+
+    def set_calibration_controls_locked(self, locked):
+        for widget in getattr(self, "manual_control_widgets", []):
+            if widget is self.self_sync_calibration_btn:
+                widget.setEnabled(not locked and self.is_serial_live())
+            else:
+                widget.setEnabled(not locked)
+
+        for button_name in (
+            "start_opencv_btn",
+            "stop_opencv_btn",
+            "start_gesture_btn",
+            "stop_gesture_btn",
+        ):
+            if hasattr(self, button_name):
+                getattr(self, button_name).setEnabled(not locked)
+
+    def update_calibration_status(self, message):
+        if hasattr(self, "calibration_status_label"):
+            self.calibration_status_label.setText(message)
+        if hasattr(self, "calibration_report_label"):
+            self.calibration_report_label.setText(message)
+        self.latest_pose_value.setText(message)
+        self.safety_state_value.setText(message)
+
+    def show_calibration_report(self, report, results):
+        if hasattr(self, "calibration_report_label"):
+            self.calibration_report_label.setText(report)
+        self.add_log(report.replace("\n", " | "), "success")
+        QMessageBox.information(self, "Self Sync Calibration Report", report)
+
+    def ask_user_obstruction_confirmation(self, servo_name):
+        display_name = SERVO_DISPLAY_NAMES.get(servo_name, servo_name)
+        box = QMessageBox(self)
+        box.setWindowTitle("Obstruction Check")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"Did {display_name} move open and close correctly?")
+        box.setInformativeText(
+            "No physical sensors are installed, so this answer is user feedback, not true force or position sensing."
+        )
+        yes_btn = box.addButton("Yes", QMessageBox.AcceptRole)
+        no_btn = box.addButton("No / Obstructed", QMessageBox.DestructiveRole)
+        retry_btn = box.addButton("Retry", QMessageBox.ActionRole)
+        skip_btn = box.addButton("Skip", QMessageBox.RejectRole)
+        stop_btn = box.addButton("Emergency Stop", QMessageBox.DestructiveRole)
+        box.setDefaultButton(yes_btn)
+        box.exec_()
+
+        clicked = box.clickedButton()
+        if clicked == yes_btn:
+            return "yes"
+        if clicked == no_btn:
+            return "obstructed"
+        if clicked == retry_btn:
+            return "retry"
+        if clicked == skip_btn:
+            return "skip"
+        if clicked == stop_btn:
+            self.emergency_stop()
+            return "abort"
+        return "unverified"
+
+    def check_obstruction_with_camera(self, servo_name, result):
+        self.add_log(
+            "Camera obstruction check is not verifiable with the current app camera pipeline; "
+            "falling back to user confirmation.",
+            "warning",
+        )
+        return None
+
+    def get_last_servo_angles(self):
+        angles = dict(DEFAULT_POSE)
+        angles.update(self.servo_safety.last_sent)
+        return angles
+
+    def send_calibration_servo_command(self, servo_name, requested_angle):
+        return self.send_servo_command(
+            "calibration",
+            servo_name,
+            requested_angle,
+            log=False,
+            force=False,
+            return_info=True,
+        )
 
     def refresh_serial_ports(self, silent=False):
         current = self.serial_port_combo.currentText() if hasattr(self, "serial_port_combo") else ""
@@ -1605,6 +1989,10 @@ class MainWindow(QMainWindow):
         self.safety_state_value.setText("Safety state normal.")
 
     def set_slider_preset(self, slider, index, target):
+        if self.is_calibration_running():
+            self.add_log("Slider preset blocked: calibration owns servo control.", "warning")
+            return
+
         servo_id = self.servo_ids[index]
         target = self.servo_safety.prepare_servo_command(
             servo_id,
@@ -1619,7 +2007,8 @@ class MainWindow(QMainWindow):
         if index >= len(self.sliders):
             return
 
-        self.claim_manual_control("slider")
+        if not self.claim_manual_control("slider"):
+            return
         servo_id = self.servo_ids[index]
         self.send_servo_command("slider", servo_id, value, log=False)
 
@@ -1632,7 +2021,8 @@ class MainWindow(QMainWindow):
         axis_code = SERVO_AXIS_CODES[servo_id]
         value = self.sliders[index].value()
 
-        self.claim_manual_control("slider")
+        if not self.claim_manual_control("slider"):
+            return
         if self.get_active_control_route():
             sent = self.send_servo_command("slider", servo_id, value, log=False)
             if not sent:
@@ -1652,7 +2042,8 @@ class MainWindow(QMainWindow):
             )
 
     def reset_manual_sliders(self):
-        self.claim_manual_control("reset")
+        if not self.claim_manual_control("reset"):
+            return
         for i, slider in enumerate(self.sliders):
             slider.setValue(DEFAULT_POSE[self.servo_ids[i]])
         if self.get_active_control_route():
@@ -1666,6 +2057,10 @@ class MainWindow(QMainWindow):
         self.safety_state_value.setText("Relax pose staged.")
 
     def claim_manual_control(self, source="slider"):
+        if self.is_calibration_running():
+            self.add_log(f"Manual {source} blocked: calibration owns servo control.", "warning")
+            return False
+
         stopped_modes = []
         if self.opencv_controller:
             self.stop_opencv()
@@ -1678,6 +2073,7 @@ class MainWindow(QMainWindow):
         if stopped_modes:
             modes = " and ".join(stopped_modes)
             self.add_log(f"Manual {source} took control; stopped {modes} mode to prevent servo fighting.", "warning")
+        return True
 
     def update_dashboard(self):
         serial_live = self.is_serial_live()
@@ -1688,6 +2084,7 @@ class MainWindow(QMainWindow):
         requested_label = self.get_route_label(requested_route)
         opencv_live = self.opencv_controller is not None
         gesture_live = self.gesture_controller is not None
+        calibration_live = self.is_calibration_running()
 
         self.set_status_pill(
             self.serial_status_label,
@@ -1723,8 +2120,8 @@ class MainWindow(QMainWindow):
         )
         self.set_metric_value(
             self.metric_labels["manual"],
-            "Armed" if active_route else "Idle",
-            "accent" if active_route else "alert",
+            "Calibrating" if calibration_live else "Armed" if active_route else "Idle",
+            "warning" if calibration_live else "accent" if active_route else "alert",
         )
         self.set_metric_value(
             self.metric_labels["vision"],
@@ -1748,13 +2145,17 @@ class MainWindow(QMainWindow):
             "online" if self.health_live_enabled and self.finger_present else "warning" if self.health_live_enabled else "accent",
         )
 
-        if gesture_live:
+        if calibration_live:
+            self.mode_value_label.setText("Self Sync Calibration")
+            self.mode_detail_label.setText("Calibration owns servo control. Other movement modes are locked.")
+            self.route_value_label.setText(f"Calibration sequence -> {active_label} -> ESP32")
+        elif gesture_live:
             self.mode_value_label.setText("Gesture Pilot")
             self.mode_detail_label.setText(f"Finger and wrist states are streaming over {active_label}.")
             self.route_value_label.setText(f"Camera -> MediaPipe -> {active_label} -> ESP32")
         elif opencv_live:
             self.mode_value_label.setText("Vision Tracking")
-            self.mode_detail_label.setText(f"OpenCV is streaming binary finger states and binary thumb_rotate over {active_label}.")
+            self.mode_detail_label.setText(f"OpenCV is streaming finger states and thumb_rotate state/angle over {active_label}.")
             self.route_value_label.setText(f"Camera -> MediaPipe -> {active_label} -> ESP32")
         elif active_route:
             self.mode_value_label.setText("Manual Live")
@@ -1792,6 +2193,27 @@ class MainWindow(QMainWindow):
         if hasattr(self, "wifi_connect_btn"):
             self.wifi_connect_btn.setEnabled(not wireless_live)
             self.wifi_disconnect_btn.setEnabled(wireless_live)
+
+        if hasattr(self, "self_sync_calibration_btn"):
+            self.self_sync_calibration_btn.setEnabled(serial_live and not calibration_live)
+            self.include_normal_thumb_calibration_check.setEnabled(not calibration_live)
+            self.include_wrist_elbow_calibration_check.setEnabled(not calibration_live)
+            for slider in self.sliders:
+                slider.setEnabled(not calibration_live)
+        if hasattr(self, "self_sync_calibration_action"):
+            self.self_sync_calibration_action.setEnabled(serial_live and not calibration_live)
+
+        if hasattr(self, "start_opencv_btn"):
+            self.start_opencv_btn.setEnabled(
+                MEDIAPIPE_AVAILABLE and bool(active_route) and not opencv_live and not gesture_live and not calibration_live
+            )
+            self.stop_opencv_btn.setEnabled(opencv_live and not calibration_live)
+
+        if hasattr(self, "start_gesture_btn"):
+            self.start_gesture_btn.setEnabled(
+                GESTURE_MEDIAPIPE and bool(active_route) and not gesture_live and not opencv_live and not calibration_live
+            )
+            self.stop_gesture_btn.setEnabled(gesture_live and not calibration_live)
 
         if serial_live:
             self.timer.start(1000)
@@ -1991,6 +2413,12 @@ class MainWindow(QMainWindow):
         pass
 
     def send_control_command(self, command, source="Control", log=False):
+        if self.is_calibration_running() and str(source).lower() not in {"calibration", "emergency"}:
+            if log:
+                self.add_log(f"{source} command blocked: calibration owns servo control.", "warning")
+            print(f"source={source} command={command} sent=blocked:calibration_active")
+            return False
+
         route = self.get_active_control_route()
         if route == "wifi":
             sent = self.wifi_communicator.send_command(command)
@@ -2011,19 +2439,51 @@ class MainWindow(QMainWindow):
         return False
 
     def format_servo_send_log(self, safe_command, sent, state=None):
+        sent_text = str(sent)
+        skipped = sent_text.startswith("skipped:") or not safe_command.should_send
+        reason = safe_command.reason or ("duplicate" if skipped else "")
+        if skipped and sent_text.startswith("skipped:"):
+            sent_text = str(safe_command.clamped)
+
+        suffix = f" skipped={str(skipped).lower()}"
+        if skipped and reason:
+            suffix += f" reason={reason}"
+
         if state is None:
             return (
                 f"source={safe_command.source} servo={safe_command.servo} "
-                f"requested={safe_command.requested} clamped={safe_command.clamped} sent={sent}"
+                f"requested={safe_command.requested} clamped={safe_command.clamped} sent={sent_text}{suffix}"
             )
 
         return (
             f"source={safe_command.source} servo={safe_command.servo} state={int(bool(state))} "
             f"requested={safe_command.requested} clamped={safe_command.clamped} "
-            f"angle={safe_command.clamped} sent={sent}"
+            f"angle={safe_command.clamped} sent={sent_text}{suffix}"
         )
 
-    def send_servo_command(self, source, servo_name, requested_angle, log=False, force=False, state=None):
+    def record_index_command(self, source):
+        now = monotonic()
+        self.index_command_times.append(now)
+        while self.index_command_times and now - self.index_command_times[0] > 1.0:
+            self.index_command_times.popleft()
+        cps = len(self.index_command_times)
+        print(f"source={source} metric=index_commands_per_second value={cps}")
+        if cps > 12 and now - self.last_index_rate_log_ts >= 1.0:
+            self.last_index_rate_log_ts = now
+            self.add_log(
+                f"index_commands_per_second={cps}; duplicate filtering is active, check for mode fighting if the hand is still.",
+                "warning",
+            )
+
+    def send_servo_command(self, source, servo_name, requested_angle, log=False, force=False, state=None, return_info=False):
+        normalized_servo = normalize_servo_name(servo_name)
+        if state is not None and normalized_servo:
+            live_state = int(bool(state))
+            if normalized_servo == "thumb_rotate":
+                requested_angle = self.thumb_rotate_angle_from_live(live_state)
+            elif normalized_servo in {"thumb", "index", "middle", "ring", "pinky"}:
+                requested_angle = 180 if live_state else 0
+
         try:
             safe_command = self.servo_safety.prepare_servo_command(
                 servo_name,
@@ -2034,30 +2494,100 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             self.add_log(str(exc), "error")
             print(f"source={source} error={exc}")
+            if return_info:
+                return {
+                    "ok": False,
+                    "error": str(exc),
+                    "sent": "error",
+                    "sent_command": False,
+                    "skipped": False,
+                }
+            return False
+
+        source_key = str(source).lower()
+        if self.is_calibration_running() and source_key not in {"calibration", "emergency"}:
+            sent_status = "blocked:calibration_active"
+            print(self.format_servo_send_log(safe_command, sent_status, state=state))
+            if log:
+                self.add_log(f"{source} command blocked: calibration owns servo control.", "warning")
+            if return_info:
+                return {
+                    "ok": False,
+                    "safe_command": safe_command,
+                    "clamped": safe_command.clamped,
+                    "sent": sent_status,
+                    "sent_command": False,
+                    "skipped": True,
+                    "reason": "calibration_active",
+                }
             return False
 
         if not safe_command.should_send:
-            print(self.format_servo_send_log(safe_command, f"skipped:{safe_command.reason or 'unchanged'}", state=state))
+            sent_status = f"skipped:{safe_command.reason or 'unchanged'}"
+            print(self.format_servo_send_log(safe_command, sent_status, state=state))
+            if return_info:
+                return {
+                    "ok": True,
+                    "safe_command": safe_command,
+                    "clamped": safe_command.clamped,
+                    "sent": sent_status,
+                    "sent_command": False,
+                    "skipped": True,
+                    "reason": safe_command.reason or "unchanged",
+                }
             return True
 
         route = self.get_active_control_route()
         if not route:
             if log:
                 self.add_log(f"{source} command blocked: no active control route.", "error")
-            print(self.format_servo_send_log(safe_command, "blocked:no_route", state=state))
+            sent_status = "blocked:no_route"
+            print(self.format_servo_send_log(safe_command, sent_status, state=state))
+            if return_info:
+                return {
+                    "ok": False,
+                    "safe_command": safe_command,
+                    "clamped": safe_command.clamped,
+                    "sent": sent_status,
+                    "sent_command": False,
+                    "skipped": False,
+                    "reason": "no_route",
+                }
             return False
 
         sent = self.send_control_command(safe_command.command, source=source, log=False)
         if sent:
             self.servo_safety.record_servo_sent(safe_command)
+            if safe_command.servo == "index":
+                self.record_index_command(source_key)
             print(self.format_servo_send_log(safe_command, safe_command.clamped, state=state))
             if log:
                 self.add_log(self.format_servo_send_log(safe_command, safe_command.clamped, state=state), "success")
+            if return_info:
+                return {
+                    "ok": True,
+                    "safe_command": safe_command,
+                    "clamped": safe_command.clamped,
+                    "sent": safe_command.clamped,
+                    "sent_command": True,
+                    "skipped": False,
+                    "reason": "",
+                }
             return True
 
         print(self.format_servo_send_log(safe_command, "failed", state=state))
         if log:
             self.add_log(f"{source} command failed: {safe_command.command}.", "error")
+        if return_info:
+            return {
+                "ok": False,
+                "safe_command": safe_command,
+                "clamped": safe_command.clamped,
+                "sent": "failed",
+                "sent_command": False,
+                "skipped": False,
+                "reason": "send_failed",
+            }
         return False
 
     def send_servo_angle(self, servo_name, value, source="control", log=False, force=False):
@@ -2116,6 +2646,12 @@ class MainWindow(QMainWindow):
         return sent
 
     def send_pose_to_active_transport(self, angles, source="control", log=False, force=False):
+        if self.is_calibration_running() and str(source).lower() not in {"calibration", "emergency"}:
+            if log:
+                self.add_log(f"{source} pose blocked: calibration owns servo control.", "warning")
+            print(f"source={source} pose sent=blocked:calibration_active")
+            return False
+
         route = self.get_active_control_route()
         safe_pose = self.servo_safety.prepare_pose_command(angles, source=source, force=force)
 
@@ -2153,6 +2689,12 @@ class MainWindow(QMainWindow):
         return True
 
     def send_pose_to_all_transports(self, angles, source="control", log=False, force=True):
+        if self.is_calibration_running() and str(source).lower() not in {"calibration", "emergency"}:
+            if log:
+                self.add_log(f"{source} pose blocked: calibration owns servo control.", "warning")
+            print(f"source={source} pose sent=blocked:calibration_active")
+            return False
+
         safe_pose = self.servo_safety.prepare_pose_command(angles, source=source, force=force)
         pose_values = safe_pose.clamped_values
         sent_any = False
@@ -2180,6 +2722,10 @@ class MainWindow(QMainWindow):
         return False
 
     def send_serial_command(self, command, label=None):
+        if self.is_calibration_running():
+            self.add_log("Command preset blocked: calibration owns servo control.", "warning")
+            return
+
         if not self.get_active_control_route():
             QMessageBox.warning(self, "Control Link Required", "Connect wireless or serial before sending commands.")
             return
@@ -2194,6 +2740,9 @@ class MainWindow(QMainWindow):
             self.add_log(f"Command failed: {command}.", "error")
 
     def start_opencv(self):
+        if self.is_calibration_running():
+            QMessageBox.warning(self, "Calibration Active", "Stop Self Sync Calibration before starting vision tracking.")
+            return
         if not MEDIAPIPE_AVAILABLE:
             QMessageBox.warning(self, "MediaPipe Missing", "Install MediaPipe to enable OpenCV tracking.")
             return
@@ -2234,10 +2783,14 @@ class MainWindow(QMainWindow):
                 sent_states[servo_name] = state
 
         if sent_states:
-            state_text = ", ".join(
-                f"{servo}={state}->{self.vision_angle_from_state(servo, state)}"
-                for servo, state in sent_states.items()
-            )
+            state_parts = []
+            for servo, state in sent_states.items():
+                angle = self.vision_angle_from_state(servo, state)
+                if servo == "thumb_rotate":
+                    state_parts.append(f"thumb_rotate state={state} angle={angle}")
+                else:
+                    state_parts.append(f"{servo} state={state} angle={angle}")
+            state_text = ", ".join(state_parts)
             self.opencv_readout_label.setText(f"Live {self.get_active_route_label()} vision states: [{state_text}]")
             self.latest_pose_value.setText(f"Vision binary states: [{state_text}]")
 
@@ -2265,6 +2818,9 @@ class MainWindow(QMainWindow):
         self.update_camera_surface(self.camera_label, pixmap)
 
     def start_gesture(self):
+        if self.is_calibration_running():
+            QMessageBox.warning(self, "Calibration Active", "Stop Self Sync Calibration before starting gesture tracking.")
+            return
         if not GESTURE_MEDIAPIPE:
             QMessageBox.warning(self, "MediaPipe Missing", "Install MediaPipe to enable gesture tracking.")
             return
@@ -2318,16 +2874,16 @@ class MainWindow(QMainWindow):
         )
         thumb_rotate_angle = self.log_thumb_rotate_live_value(thumb_rotate_live, "gesture")
         commands = [
-            ("thumb_rotate", thumb_rotate_angle),
-            ("index", 180 if gesture_data["index"] else 0),
-            ("middle", 180 if gesture_data["middle"] else 0),
-            ("ring", 180 if gesture_data["ring"] else 0),
-            ("pinky", 180 if gesture_data["pinky"] else 0),
-            ("wrist", gesture_data["wrist"]),
+            ("thumb_rotate", thumb_rotate_angle, int(bool(thumb_rotate_live))),
+            ("index", 180 if gesture_data["index"] else 0, int(bool(gesture_data["index"]))),
+            ("middle", 180 if gesture_data["middle"] else 0, int(bool(gesture_data["middle"]))),
+            ("ring", 180 if gesture_data["ring"] else 0, int(bool(gesture_data["ring"]))),
+            ("pinky", 180 if gesture_data["pinky"] else 0, int(bool(gesture_data["pinky"]))),
+            ("wrist", gesture_data["wrist"], None),
         ]
 
-        for servo_name, angle in commands:
-            if not self.send_servo_command("gesture", servo_name, angle, log=False):
+        for servo_name, angle, state in commands:
+            if not self.send_servo_command("gesture", servo_name, angle, log=False, state=state):
                 return
 
         readout = (
@@ -2338,7 +2894,7 @@ class MainWindow(QMainWindow):
         )
         self.gesture_readout_label.setText(readout)
         self.latest_pose_value.setText(
-            f"Gesture payload: O{thumb_rotate_angle} "
+            f"Gesture payload: thumb_rotate state={int(bool(thumb_rotate_live))} angle={thumb_rotate_angle} "
             f"I{gesture_data['index']} M{gesture_data['middle']} "
             f"R{gesture_data['ring']} K{gesture_data['pinky']} "
             f"W{gesture_data['wrist']}"
@@ -2350,6 +2906,10 @@ class MainWindow(QMainWindow):
             self.last_gesture_log_ts = now
 
     def emergency_stop(self):
+        calibration_was_active = self.is_calibration_running()
+        if calibration_was_active:
+            self.calibration_controller.stop_self_sync_calibration("CALIBRATION_ABORTED", show_report=False)
+
         self.stop_opencv()
         self.stop_gesture()
 
@@ -2360,9 +2920,19 @@ class MainWindow(QMainWindow):
             force=True,
         )
 
-        self.safety_state_value.setText("Emergency stop executed. Hand open requested and wrist returned to neutral.")
+        if calibration_was_active:
+            self.safety_state_value.setText("CALIBRATION_ABORTED. Hand open requested and wrist returned to neutral.")
+        else:
+            self.safety_state_value.setText("Emergency stop executed. Hand open requested and wrist returned to neutral.")
         self.add_log("Emergency stop executed.", "error")
         self.update_dashboard()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.emergency_stop()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def closeEvent(self, event):
         self.emergency_stop()
@@ -2376,4 +2946,5 @@ if __name__ == "__main__":
     app.setFont(QFont("Bahnschrift", 10))
     window = MainWindow()
     window.show()
+    QTimer.singleShot(350, window.show_startup_calibration_prompt)
     sys.exit(app.exec_())

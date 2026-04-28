@@ -142,14 +142,21 @@ class OpenCVController(QThread):
                 else:
                     self.lost_frames += 1
 
-                overlay = (
-                    " ".join(f"{name}:{states[name]}" for name in self.vision_servo_names)
-                    if tracking
-                    else f"NO HAND - holding last safe states {previous_states}"
-                )
+                if tracking:
+                    overlay_parts = []
+                    for name in self.vision_servo_names:
+                        if name == "thumb_rotate":
+                            angle = 180 if states[name] else 90
+                            overlay_parts.append(f"thumb_rotate state={states[name]} angle={angle}")
+                        else:
+                            angle = 180 if states[name] else 0
+                            overlay_parts.append(f"{name} state={states[name]} angle={angle}")
+                    overlay = " ".join(overlay_parts)
+                else:
+                    overlay = f"NO HAND - holding last safe states {previous_states}"
                 cv2.putText(
                     frame,
-                    "Vision binary states: 0=open 1=close, thumb uses thumb_rotate",
+                    "Vision states: fingers 0/180, thumb_rotate 0=>90 1=>180",
                     (10, 32),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.55,
