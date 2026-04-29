@@ -72,10 +72,12 @@ class MainWindow(QMainWindow):
         self.manual_control_widgets = []
         self.last_auto_log_ts = 0.0
         self.last_gesture_log_ts = 0.0
+        self.last_gesture_states = {}
         self.index_command_times = deque()
         self.last_index_rate_log_ts = 0.0
         self.active_motion_source = None
         self.last_vision_states = {}
+        self.pending_status_context = ""
         self.health_bpm = 0
         self.health_spo2 = 0
         self.finger_present = False
@@ -208,6 +210,10 @@ class MainWindow(QMainWindow):
                 );
                 color: #f3ecff;
                 font-family: "Bahnschrift SemiCondensed", "Trebuchet MS";
+            }
+            QDialog {
+                background: #08050d;
+                color: #f3ecff;
             }
             QScrollArea, QScrollArea > QWidget > QWidget {
                 background: transparent;
@@ -489,6 +495,30 @@ class MainWindow(QMainWindow):
                 padding: 12px;
                 font-family: "Consolas", "Courier New";
                 font-size: 12px;
+            }
+            QCheckBox {
+                background: transparent;
+                color: #ffffff;
+                spacing: 8px;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QCheckBox:disabled {
+                color: #8d819d;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 5px;
+                border: 1px solid #7c3aed;
+                background: #05030a;
+            }
+            QCheckBox::indicator:hover {
+                border: 1px solid #c084fc;
+            }
+            QCheckBox::indicator:checked {
+                background: #7c3aed;
+                border: 1px solid #d9a7ff;
             }
             QScrollBar:vertical {
                 background: transparent;
@@ -796,6 +826,40 @@ class MainWindow(QMainWindow):
         self.wifi_control_feedback_label.setObjectName("CardDescription")
         self.wifi_control_feedback_label.setWordWrap(True)
 
+        sinric_panel = QFrame()
+        sinric_panel.setObjectName("SliderCard")
+        sinric_layout = QVBoxLayout(sinric_panel)
+        sinric_layout.setContentsMargins(16, 16, 16, 16)
+        sinric_layout.setSpacing(10)
+
+        self.sinric_enable_check = QCheckBox("Enable Sinric Pro / Wi-Fi wrist-elbow control")
+        self.sinric_enable_check.stateChanged.connect(self.set_sinric_runtime_enabled)
+
+        sinric_note = QLabel("Firmware default is compile-time OFF. Enable with ENABLE_SINRIC_PRO = 1 and upload.")
+        sinric_note.setObjectName("CardDescription")
+        sinric_note.setWordWrap(True)
+
+        sinric_actions = QHBoxLayout()
+        sinric_actions.setSpacing(10)
+        self.wifi_status_btn = QPushButton("Wi-Fi Status")
+        self.style_button(self.wifi_status_btn, "ghost")
+        self.wifi_status_btn.clicked.connect(self.request_wifi_status)
+        self.sinric_status_btn = QPushButton("Query Sinric Status")
+        self.style_button(self.sinric_status_btn, "ghost")
+        self.sinric_status_btn.clicked.connect(self.request_sinric_status)
+        sinric_actions.addWidget(self.wifi_status_btn)
+        sinric_actions.addWidget(self.sinric_status_btn)
+        sinric_actions.addStretch()
+
+        self.sinric_feedback_label = QLabel("Sinric controls only wrist and elbow when enabled in firmware.")
+        self.sinric_feedback_label.setObjectName("CardDescription")
+        self.sinric_feedback_label.setWordWrap(True)
+
+        sinric_layout.addWidget(self.sinric_enable_check)
+        sinric_layout.addWidget(sinric_note)
+        sinric_layout.addLayout(sinric_actions)
+        sinric_layout.addWidget(self.sinric_feedback_label)
+
         self.credit_label = QLabel("Software made by Abishek M.")
         self.credit_label.setObjectName("TelemetryCaption")
 
@@ -804,6 +868,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(wireless_fields)
         layout.addLayout(route_row)
         layout.addWidget(self.wifi_control_feedback_label)
+        layout.addWidget(sinric_panel)
         layout.addStretch()
         layout.addWidget(self.credit_label)
         return card
@@ -934,7 +999,7 @@ class MainWindow(QMainWindow):
         self.include_normal_thumb_calibration_check.setChecked(
             self.calibration_config.include_normal_thumb_in_calibration
         )
-        self.include_wrist_elbow_calibration_check = QCheckBox("Include wrist/elbow")
+        self.include_wrist_elbow_calibration_check = QCheckBox("Include elbow/wrist movement")
         self.include_wrist_elbow_calibration_check.setChecked(
             self.calibration_config.include_wrist_elbow
         )
@@ -1224,6 +1289,7 @@ class MainWindow(QMainWindow):
             "- Wireless pose packets: <T,I,M,R,K,W,O,E>\n"
             "- Presets: G, R, T, ER, EH, EF, WR, WH, WF, TO, TC\n"
             "- thumb_rotate is always clamped to 90-180 degrees\n"
+            "- Sinric status: WIFI_STATUS, SINRIC_STATUS, SINRIC_ON, SINRIC_OFF\n"
             "- Device name: NAME:your_device_name\n"
             "- Health monitor: HEALTH,1 start | HEALTH,0 stop | HEALTH? once\n"
             "- Health reports: REPORT,bpm,spo2 | Buzzer: BZ,1 or BZ,0; firmware default is muted"
@@ -1446,7 +1512,7 @@ class MainWindow(QMainWindow):
             if hasattr(self, "include_normal_thumb_calibration_check")
             else self.calibration_config.include_normal_thumb_in_calibration
         )
-        include_wrist_check = QCheckBox("Include wrist/elbow")
+        include_wrist_check = QCheckBox("Include elbow/wrist movement")
         include_wrist_check.setChecked(
             self.include_wrist_elbow_calibration_check.isChecked()
             if hasattr(self, "include_wrist_elbow_calibration_check")
@@ -1459,7 +1525,7 @@ class MainWindow(QMainWindow):
         self.style_button(run_btn, "primary")
         run_btn.setEnabled(serial_ready)
         skip_btn = QPushButton("Skip")
-        self.style_button(skip_btn, "ghost")
+        self.style_button(skip_btn, "primary")
         stop_btn = QPushButton("Emergency Stop")
         self.style_button(stop_btn, "danger")
         button_row.addWidget(run_btn)
@@ -1635,6 +1701,11 @@ class MainWindow(QMainWindow):
         retry_btn = box.addButton("Retry", QMessageBox.ActionRole)
         skip_btn = box.addButton("Skip", QMessageBox.RejectRole)
         stop_btn = box.addButton("Emergency Stop", QMessageBox.DestructiveRole)
+        self.style_button(yes_btn, "primary")
+        self.style_button(retry_btn, "ghost")
+        self.style_button(skip_btn, "primary")
+        self.style_button(no_btn, "danger")
+        self.style_button(stop_btn, "danger")
         box.setDefaultButton(yes_btn)
         box.exec_()
 
@@ -1838,6 +1909,49 @@ class MainWindow(QMainWindow):
             else:
                 self.wifi_feedback_label.setText(f"ESP32 WiFi response: {line}")
                 self.add_log(f"ESP32 WiFi response: {line}", "info")
+            return
+
+        if line == "WIFI_STATUS:":
+            self.pending_status_context = "wifi"
+            self.sinric_feedback_label.setText("Wi-Fi status from ESP32:")
+            self.add_log("ESP32 Wi-Fi status:", "info")
+            return
+
+        if line == "SINRIC_STATUS:":
+            self.pending_status_context = "sinric"
+            self.sinric_feedback_label.setText("Sinric status from ESP32:")
+            self.add_log("ESP32 Sinric status:", "info")
+            return
+
+        if line.startswith(("enabled=", "runtime=", "connected=", "ip=")):
+            context = getattr(self, "pending_status_context", "")
+            label = "Sinric" if context == "sinric" else "Wi-Fi" if context == "wifi" else "ESP32"
+            current = self.sinric_feedback_label.text() if hasattr(self, "sinric_feedback_label") else ""
+            separator = " " if current.endswith(":") else " | "
+            self.sinric_feedback_label.setText(f"{current}{separator}{line}")
+            self.add_log(f"{label} status: {line}", "info")
+            if context == "sinric" and line.strip() == "enabled=0":
+                message = "Firmware compiled with ENABLE_SINRIC_PRO=0. Recompile with 1."
+                self.sinric_feedback_label.setText(f"{self.sinric_feedback_label.text()} | {message}")
+                self.add_log(message, "warning")
+            return
+
+        if line.startswith("SINRIC,"):
+            state = line.split(",", 1)[1].strip().upper() if "," in line else ""
+            if hasattr(self, "sinric_enable_check"):
+                previous_block = self.sinric_enable_check.blockSignals(True)
+                if state in {"ON", "READY", "CONNECTED"}:
+                    self.sinric_enable_check.setChecked(True)
+                elif state in {"OFF", "DISABLED_BY_CONFIG", "NOT_READY", "MISSING_SECRETS", "WIFI_OFFLINE"}:
+                    self.sinric_enable_check.setChecked(False)
+                self.sinric_enable_check.blockSignals(previous_block)
+            if state == "DISABLED_BY_CONFIG":
+                message = "Firmware compiled with ENABLE_SINRIC_PRO=0. Recompile with 1."
+                self.sinric_feedback_label.setText(message)
+                self.add_log(f"ESP32 Sinric response: {line} - {message}", "warning")
+            else:
+                self.sinric_feedback_label.setText(f"ESP32 Sinric response: {line}")
+                self.add_log(f"ESP32 Sinric response: {line}", "info")
             return
 
         if line.startswith("NAME,"):
@@ -2194,6 +2308,12 @@ class MainWindow(QMainWindow):
             self.wifi_connect_btn.setEnabled(not wireless_live)
             self.wifi_disconnect_btn.setEnabled(wireless_live)
 
+        if hasattr(self, "sinric_enable_check"):
+            status_route_live = serial_live or wireless_live
+            self.sinric_enable_check.setEnabled(status_route_live and not calibration_live)
+            self.wifi_status_btn.setEnabled(status_route_live)
+            self.sinric_status_btn.setEnabled(status_route_live)
+
         if hasattr(self, "self_sync_calibration_btn"):
             self.self_sync_calibration_btn.setEnabled(serial_live and not calibration_live)
             self.include_normal_thumb_calibration_check.setEnabled(not calibration_live)
@@ -2393,6 +2513,66 @@ class MainWindow(QMainWindow):
             self.wifi_feedback_label.setText("Failed to send WiFi disable request over serial.")
             self.add_log("Failed to send WiFi disable request over serial.", "error")
 
+    def request_firmware_status(self, command, label):
+        if self.serial_communicator and self.serial_communicator.is_connected():
+            sent = self.serial_communicator.send_command(command)
+            if sent:
+                self.sinric_feedback_label.setText(f"{label} status request sent over USB serial.")
+                self.add_log(f"{label} status request sent.", "info")
+            else:
+                self.sinric_feedback_label.setText(f"{label} status request failed over USB serial.")
+                self.add_log(f"{label} status request failed.", "error")
+            return
+
+        if self.wifi_communicator and self.wifi_communicator.is_connected():
+            response = self.wifi_communicator.send_command(command, expect_response=True)
+            if response:
+                lines = [line.strip() for line in str(response).splitlines() if line.strip()]
+                self.sinric_feedback_label.setText(" | ".join(lines))
+                for line in lines:
+                    self.handle_serial_line(line)
+                return
+            self.sinric_feedback_label.setText(f"{label} status request failed over wireless.")
+            self.add_log(f"{label} status request failed over wireless.", "error")
+            return
+
+        QMessageBox.warning(self, "Connection Required", f"Connect serial or wireless before requesting {label} status.")
+
+    def request_wifi_status(self):
+        self.request_firmware_status("WIFI_STATUS", "Wi-Fi")
+
+    def request_sinric_status(self):
+        self.request_firmware_status("SINRIC_STATUS", "Sinric")
+
+    def set_sinric_runtime_enabled(self, state):
+        command = "SINRIC_ON" if state == Qt.Checked else "SINRIC_OFF"
+        if self.serial_communicator and self.serial_communicator.is_connected():
+            if self.serial_communicator.send_command(command):
+                action = "enable" if state == Qt.Checked else "disable"
+                self.sinric_feedback_label.setText(f"Sinric {action} request sent over USB serial.")
+                self.add_log(
+                    f"Sinric {action} request sent. Firmware must be compiled with ENABLE_SINRIC_PRO = 1.",
+                    "info",
+                )
+            else:
+                self.sinric_feedback_label.setText("Sinric runtime request failed over USB serial.")
+                self.add_log("Sinric runtime request failed over USB serial.", "error")
+            return
+
+        if self.wifi_communicator and self.wifi_communicator.is_connected():
+            response = self.wifi_communicator.send_command(command, expect_response=True)
+            if response:
+                lines = [line.strip() for line in str(response).splitlines() if line.strip()]
+                self.sinric_feedback_label.setText(" | ".join(lines))
+                for line in lines:
+                    self.handle_serial_line(line)
+                return
+            self.sinric_feedback_label.setText("Sinric runtime request failed over wireless.")
+            self.add_log("Sinric runtime request failed over wireless.", "error")
+            return
+
+        self.sinric_feedback_label.setText("Connect serial or wireless before changing Sinric runtime state.")
+
     def reboot_esp32(self):
         if not self.serial_communicator or not self.serial_communicator.is_connected():
             QMessageBox.warning(self, "Serial Required", "Connect serial before rebooting the ESP32.")
@@ -2445,7 +2625,7 @@ class MainWindow(QMainWindow):
         if skipped and sent_text.startswith("skipped:"):
             sent_text = str(safe_command.clamped)
 
-        suffix = f" skipped={str(skipped).lower()}"
+        suffix = f" command={safe_command.command} skipped={str(skipped).lower()}"
         if skipped and reason:
             suffix += f" reason={reason}"
 
@@ -2457,8 +2637,8 @@ class MainWindow(QMainWindow):
 
         return (
             f"source={safe_command.source} servo={safe_command.servo} state={int(bool(state))} "
-            f"requested={safe_command.requested} clamped={safe_command.clamped} "
-            f"angle={safe_command.clamped} sent={sent_text}{suffix}"
+            f"angle={safe_command.clamped} sent={sent_text} "
+            f"requested={safe_command.requested} clamped={safe_command.clamped}{suffix}"
         )
 
     def record_index_command(self, source):
@@ -2627,22 +2807,26 @@ class MainWindow(QMainWindow):
 
     def send_vision_state_command(self, servo_name, state):
         live = int(bool(state))
-        angle = self.vision_angle_from_state(servo_name, live)
-
-        try:
-            safe_command = self.servo_safety.prepare_servo_command(
-                servo_name,
-                angle,
-                source="vision",
-            )
-        except ValueError as exc:
-            self.add_log(str(exc), "error")
-            print(f"source=vision servo={servo_name} state={live} angle={angle} sent=error")
+        normalized_servo = normalize_servo_name(servo_name)
+        if normalized_servo not in VISION_SERVOS:
+            self.add_log(f"Vision command blocked: {servo_name} is not a vision servo.", "warning")
+            print(f"source=vision servo={servo_name} state={live} sent=blocked:not_vision_servo")
             return False
 
-        sent = self.send_servo_command("vision", safe_command.servo, angle, state=live)
+        angle = self.vision_angle_from_state(normalized_servo, live)
+        if normalized_servo == "thumb_rotate":
+            print(
+                "source=vision stage=mapping servo=thumb_rotate "
+                f"state={live} angle={angle} mapping=0->90,1->180"
+            )
+        sent = self.send_servo_command(
+            source="vision",
+            servo_name=normalized_servo,
+            requested_angle=angle,
+            state=live,
+        )
         if sent:
-            self.last_vision_states[safe_command.servo] = live
+            self.last_vision_states[normalized_servo] = live
         return sent
 
     def send_pose_to_active_transport(self, angles, source="control", log=False, force=False):
@@ -2779,6 +2963,8 @@ class MainWindow(QMainWindow):
             if servo_name not in angles:
                 continue
             state = int(bool(angles[servo_name]))
+            if self.last_vision_states.get(servo_name) == state:
+                continue
             if self.send_vision_state_command(servo_name, state):
                 sent_states[servo_name] = state
 
@@ -2839,6 +3025,7 @@ class MainWindow(QMainWindow):
         self.gesture_controller.gesture_signal.connect(self.send_gesture_data)
         self.gesture_controller.start()
         self.active_motion_source = "gesture"
+        self.last_gesture_states = {}
         self.gesture_readout_label.setText("Gesture tracking is warming up.")
         self.safety_state_value.setText(f"Camera reserved for {self.get_active_route_label()} gesture control.")
         self.add_log(f"Hand gesture tracking started over {self.get_active_route_label()}.", "success")
@@ -2857,6 +3044,7 @@ class MainWindow(QMainWindow):
             self.add_log("Hand gesture tracking stopped.", "warning")
             if self.active_motion_source == "gesture":
                 self.active_motion_source = None
+            self.last_gesture_states = {}
         self.update_dashboard()
 
     def update_gesture_camera(self, pixmap):
@@ -2873,8 +3061,13 @@ class MainWindow(QMainWindow):
             1 if gesture_data.get("thumb_bend", gesture_data.get("thumb_rotate", 90)) >= 90 else 0,
         )
         thumb_rotate_angle = self.log_thumb_rotate_live_value(thumb_rotate_live, "gesture")
+        thumb_rotate_state = int(bool(thumb_rotate_live))
+        print(
+            "source=gesture stage=mapping servo=thumb_rotate "
+            f"state={thumb_rotate_state} angle={thumb_rotate_angle} mapping=0->90,1->180"
+        )
         commands = [
-            ("thumb_rotate", thumb_rotate_angle, int(bool(thumb_rotate_live))),
+            ("thumb_rotate", thumb_rotate_angle, thumb_rotate_state),
             ("index", 180 if gesture_data["index"] else 0, int(bool(gesture_data["index"]))),
             ("middle", 180 if gesture_data["middle"] else 0, int(bool(gesture_data["middle"]))),
             ("ring", 180 if gesture_data["ring"] else 0, int(bool(gesture_data["ring"]))),
@@ -2883,8 +3076,12 @@ class MainWindow(QMainWindow):
         ]
 
         for servo_name, angle, state in commands:
+            if state is not None and self.last_gesture_states.get(servo_name) == state:
+                continue
             if not self.send_servo_command("gesture", servo_name, angle, log=False, state=state):
                 return
+            if state is not None:
+                self.last_gesture_states[servo_name] = state
 
         readout = (
             f"Thumb signal {gesture_data['thumb_bend']} -> Thumb Rotate {int(bool(thumb_rotate_live))}:{thumb_rotate_angle} | "

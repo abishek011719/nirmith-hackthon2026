@@ -261,7 +261,7 @@ int& servoPositionForId(ServoId id) {
 
 int clampAngle(ServoId id, int angle) {
   if (id == SERVO_THUMB_ROTATE) {
-    return constrain(angle, 90, 180);
+    return constrain(angle, 180, 90);
   }
   return constrain(angle, 0, 180);
 }

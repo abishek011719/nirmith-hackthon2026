@@ -4,16 +4,44 @@
 
 #define BLYNK_PRINT Serial
 
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+
+#ifndef ENABLE_SINRIC_PRO
+#define ENABLE_SINRIC_PRO 0
+#endif
+#ifndef WIFI_SSID
+#define WIFI_SSID "YOUR_WIFI_SSID"
+#endif
+#ifndef WIFI_PASS
+#define WIFI_PASS "YOUR_WIFI_PASSWORD"
+#endif
+#ifndef SINRIC_APP_KEY
+#define SINRIC_APP_KEY "YOUR_SINRIC_APP_KEY"
+#endif
+#ifndef SINRIC_APP_SECRET
+#define SINRIC_APP_SECRET "YOUR_SINRIC_APP_SECRET"
+#endif
+#ifndef SINRIC_DEVICE_WRIST
+#define SINRIC_DEVICE_WRIST "YOUR_WRIST_DEVICE_ID"
+#endif
+#ifndef SINRIC_DEVICE_ELBOW
+#define SINRIC_DEVICE_ELBOW "YOUR_ELBOW_DEVICE_ID"
+#endif
+
 #include <WiFi.h>
 #include <BlynkSimpleEsp32.h>
 #include <Wire.h>
 #include "MAX30105.h"
 #include <math.h>
 #include <ESP32Servo.h>
+#include <string.h>
 
-// WiFi
-char ssid[] = "iPhone";
-char pass[] = "1234567890";
+#if ENABLE_SINRIC_PRO
+#include <SinricPro.h>
+#include <SinricProSwitch.h>
+#endif
 
 // Sensor
 MAX30105 particleSensor;
@@ -57,8 +85,15 @@ int wristPos = 90, thumbRotPos = 90, elbowPos = 90;
 // Control
 bool manualBuzzer = false;
 bool opencvRunning = false;
+bool wifiEnabled = false;
+bool blynkEnabled = false;
+bool sinricEnabled = false;
+bool sinricInitialized = false;
+bool sinricRuntimeEnabled = (ENABLE_SINRIC_PRO != 0);
+bool sinricConnected = false;
 unsigned long lastSerialTime = 0;
 String serialBuffer = "";
+const unsigned long wifiConnectTimeoutMs = 10000;
 
 // Timing
 unsigned long lastUpdate = 0;
@@ -235,6 +270,168 @@ bool writeServoSafe(const String& servoName, int requested, const char* source, 
   return writeServoSafe(servoIdFromToken(servoName), requested, source, force);
 }
 
+bool secretIsConfigured(const char* value, const char* placeholder) {
+  return value != nullptr && strlen(value) > 0 && strcmp(value, placeholder) != 0;
+}
+
+bool configuredWifiSecretsAvailable() {
+  return secretIsConfigured(WIFI_SSID, "YOUR_WIFI_SSID") &&
+         secretIsConfigured(WIFI_PASS, "YOUR_WIFI_PASSWORD");
+}
+
+bool configuredSinricSecretsAvailable() {
+  return secretIsConfigured(SINRIC_APP_KEY, "YOUR_SINRIC_APP_KEY") &&
+         secretIsConfigured(SINRIC_APP_SECRET, "YOUR_SINRIC_APP_SECRET") &&
+         secretIsConfigured(SINRIC_DEVICE_WRIST, "YOUR_WRIST_DEVICE_ID") &&
+         secretIsConfigured(SINRIC_DEVICE_ELBOW, "YOUR_ELBOW_DEVICE_ID");
+}
+
+void printWifiStatus(Print& out) {
+  bool connected = WiFi.status() == WL_CONNECTED;
+  out.println("WIFI_STATUS:");
+  out.print("enabled=");
+  out.println(wifiEnabled ? 1 : 0);
+  out.print("connected=");
+  out.println(connected ? 1 : 0);
+  out.print("ip=");
+  if (connected) {
+    out.println(WiFi.localIP());
+  } else {
+    out.println("0.0.0.0");
+  }
+}
+
+void printSinricStatus(Print& out) {
+  out.println("SINRIC_STATUS:");
+  out.print("enabled=");
+  out.println((ENABLE_SINRIC_PRO != 0) ? 1 : 0);
+  out.print("runtime=");
+  out.println((ENABLE_SINRIC_PRO && sinricRuntimeEnabled) ? 1 : 0);
+  out.print("connected=");
+  out.println((ENABLE_SINRIC_PRO && sinricConnected) ? 1 : 0);
+}
+
+void printDeviceStatus(Print& out) {
+  out.println("STATUS:");
+  out.print("thumb_rotate=");
+  out.println(thumbRotPos);
+  out.print("wrist=");
+  out.println(wristPos);
+  out.print("elbow=");
+  out.println(elbowPos);
+  printWifiStatus(out);
+  printSinricStatus(out);
+}
+
+#if ENABLE_SINRIC_PRO
+bool onSinricWristPowerState(const String& deviceId, bool& state) {
+  (void)deviceId;
+  int requested = state ? 180 : 0;
+  Serial.print("source=sinric device=wrist state=");
+  Serial.print(state ? "ON" : "OFF");
+  Serial.print(" servo=wrist requested=");
+  Serial.println(requested);
+  writeServoSafe(SERVO_WRIST, requested, "sinric", true);
+  return true;
+}
+
+bool onSinricElbowPowerState(const String& deviceId, bool& state) {
+  (void)deviceId;
+  int requested = state ? 180 : 0;
+  Serial.print("source=sinric device=elbow state=");
+  Serial.print(state ? "ON" : "OFF");
+  Serial.print(" servo=elbow requested=");
+  Serial.println(requested);
+  writeServoSafe(SERVO_ELBOW, requested, "sinric", true);
+  return true;
+}
+
+bool initializeSinricPro() {
+  if (!sinricRuntimeEnabled) {
+    Serial.println("SINRIC,OFF");
+    return false;
+  }
+  if (sinricInitialized) {
+    sinricEnabled = WiFi.status() == WL_CONNECTED;
+    return sinricEnabled;
+  }
+  if (!configuredSinricSecretsAvailable()) {
+    Serial.println("SINRIC,MISSING_SECRETS");
+    sinricEnabled = false;
+    return false;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("SINRIC,WIFI_OFFLINE");
+    sinricEnabled = false;
+    return false;
+  }
+
+  SinricProSwitch& wristSwitch = SinricPro[SINRIC_DEVICE_WRIST];
+  wristSwitch.onPowerState(onSinricWristPowerState);
+  SinricProSwitch& elbowSwitch = SinricPro[SINRIC_DEVICE_ELBOW];
+  elbowSwitch.onPowerState(onSinricElbowPowerState);
+
+  SinricPro.onConnected([]() {
+    sinricConnected = true;
+    Serial.println("SINRIC,CONNECTED");
+  });
+  SinricPro.onDisconnected([]() {
+    sinricConnected = false;
+    Serial.println("SINRIC,DISCONNECTED");
+  });
+  SinricPro.begin(SINRIC_APP_KEY, SINRIC_APP_SECRET);
+  sinricInitialized = true;
+  sinricEnabled = true;
+  Serial.println("SINRIC,READY");
+  return true;
+}
+#else
+bool initializeSinricPro() {
+  sinricEnabled = false;
+  sinricConnected = false;
+  return false;
+}
+#endif
+
+bool processSinricCommand(const String& cmd, Print& out) {
+  if (cmd == "STATUS") {
+    printDeviceStatus(out);
+    return true;
+  }
+
+  if (cmd == "WIFI_STATUS") {
+    printWifiStatus(out);
+    return true;
+  }
+  if (cmd == "SINRIC_STATUS") {
+    printSinricStatus(out);
+    return true;
+  }
+  if (cmd == "SINRIC_OFF") {
+    sinricRuntimeEnabled = false;
+    sinricEnabled = false;
+    sinricConnected = false;
+    out.println("SINRIC,OFF");
+    return true;
+  }
+  if (cmd == "SINRIC_ON") {
+#if ENABLE_SINRIC_PRO
+    sinricRuntimeEnabled = true;
+    bool ready = initializeSinricPro();
+    if (ready) {
+      out.println("SINRIC,ON");
+    } else {
+      out.println("SINRIC,NOT_READY");
+    }
+#else
+    sinricRuntimeEnabled = false;
+    out.println("SINRIC,DISABLED_BY_CONFIG");
+#endif
+    return true;
+  }
+  return false;
+}
+
 void configureBuzzerPwm() {
 #if ENABLE_BUZZER
   ledcSetup(channel, 2000, 8);
@@ -344,19 +541,37 @@ void setup() {
 
   delay(2000); // avoid brownout
 
-  // WiFi connect
-  WiFi.begin(ssid, pass);
-  Serial.print("Connecting WiFi");
+  if (configuredWifiSecretsAvailable()) {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    Serial.print("Connecting WiFi");
+    unsigned long wifiStartMs = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - wifiStartMs) < wifiConnectTimeoutMs) {
+      delay(500);
+      Serial.print(".");
+    }
 
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiEnabled = true;
+      Serial.println("\nWiFi Connected");
+      Serial.print("IP Address: ");
+      Serial.println(WiFi.localIP());
+      Blynk.begin(BLYNK_AUTH_TOKEN, WIFI_SSID, WIFI_PASS);
+      blynkEnabled = true;
+      initializeSinricPro();
+    } else {
+      WiFi.disconnect(true, false);
+      WiFi.mode(WIFI_OFF);
+      wifiEnabled = false;
+      Serial.println("\nWIFI,FAILED");
+      Serial.println("WiFi connection timed out. Starting in serial-only mode.");
+      initializeSinricPro();
+    }
+  } else {
+    wifiEnabled = false;
+    Serial.println("No WiFi credentials in secrets.h. Starting in serial-only mode.");
+    initializeSinricPro();
   }
-
-  Serial.println("\nWiFi Connected");
-
-  // Blynk connect
-  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
 
   // Buzzer setup is disabled by default so LEDC/PWM cannot fight servos.
   configureBuzzerPwm();
@@ -396,7 +611,15 @@ void setup() {
 }
 
 void loop() {
-  Blynk.run();
+  if (blynkEnabled) {
+    Blynk.run();
+  }
+
+#if ENABLE_SINRIC_PRO
+  if (sinricEnabled && sinricRuntimeEnabled && WiFi.status() == WL_CONNECTED) {
+    SinricPro.handle();
+  }
+#endif
 
   while (Serial.available()) {
     char c = Serial.read();
@@ -413,6 +636,10 @@ void loop() {
       Serial.print("RX=[");
       Serial.print(serialBuffer);
       Serial.println("]");
+      if (processSinricCommand(serialBuffer, Serial)) {
+        serialBuffer = "";
+        continue;
+      }
       if (serialBuffer == "CALIBRATE_START") {
         Serial.println("CALIBRATE,START,OK");
         serialBuffer = "";

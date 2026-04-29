@@ -46,6 +46,8 @@ class HandGestureController(QThread):
         self.pending_finger_states = dict(self.prev_finger_states)
         self.pending_finger_counts = {name: 0 for name in self.prev_finger_states}
         self.last_emitted_gesture = None
+        self.last_thumb_debug_state = None
+        self.last_thumb_debug_at = 0.0
         
         # Control zone dimensions
         self.zone_x1 = 0
@@ -184,7 +186,7 @@ class HandGestureController(QThread):
                         cv2.putText(frame, f"Wrist:{wrist_angle}", (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
                         cv2.putText(
                             frame,
-                            f"Thumb:{thumb_bend} RotLive:{thumb_rot_live} Rot:{thumb_rot} Wrist:{wrist_angle}",
+                            f"Thumb:{thumb_bend} thumb_state:{thumb_rot_live} thumb_rotate:{thumb_rot} Wrist:{wrist_angle}",
                             (10, 120),
                             cv2.FONT_HERSHEY_SIMPLEX,
                             0.5,
@@ -195,7 +197,7 @@ class HandGestureController(QThread):
                                    (10, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
                         cv2.putText(
                             frame,
-                            "Thumb bend and thumb rotation are streamed separately",
+                            "Thumb open/close drives thumb_rotate only",
                             (10, 170),
                             cv2.FONT_HERSHEY_SIMPLEX,
                             0.45,
@@ -290,19 +292,74 @@ class HandGestureController(QThread):
         self.prev_thumb_bend = state
         return state
 
-    def thumb_rotation(self, lm):
+    def _distance(self, a, b):
+        return math.hypot(a.x - b.x, a.y - b.y)
+
+    def _point_inside_polygon(self, point, polygon):
+        x, y = point
+        inside = False
+        j = len(polygon) - 1
+        for i in range(len(polygon)):
+            xi, yi = polygon[i]
+            xj, yj = polygon[j]
+            intersects = ((yi > y) != (yj > y)) and (
+                x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi
+            )
+            if intersects:
+                inside = not inside
+            j = i
+        return inside
+
+    def _thumb_open_close_metrics(self, lm):
         thumb_tip = lm[4]
-        wrist = lm[0]
-        dx = thumb_tip.x - wrist.x
+        palm_points = [lm[index] for index in (0, 5, 9, 13, 17)]
+        palm_center_x = sum(point.x for point in palm_points) / len(palm_points)
+        palm_center_y = sum(point.y for point in palm_points) / len(palm_points)
+        palm_width = max(self._distance(lm[5], lm[17]), 1e-4)
+        palm_polygon = [(point.x, point.y) for point in palm_points]
+
+        return {
+            "inside_palm": int(self._point_inside_polygon((thumb_tip.x, thumb_tip.y), palm_polygon)),
+            "tip_center_ratio": math.hypot(
+                thumb_tip.x - palm_center_x,
+                thumb_tip.y - palm_center_y,
+            ) / palm_width,
+            "tip_index_ratio": self._distance(thumb_tip, lm[5]) / palm_width,
+            "tip_mcp_ratio": self._distance(thumb_tip, lm[2]) / palm_width,
+        }
+
+    def _log_thumb_detection(self, raw_state, stable_state, metrics):
+        now = cv2.getTickCount() / cv2.getTickFrequency()
+        changed = self.last_thumb_debug_state != stable_state
+        if changed or now - self.last_thumb_debug_at >= 1.0:
+            print(
+                "source=gesture stage=mediapipe servo=thumb_rotate "
+                f"thumb_raw_state={raw_state} thumb_state={stable_state} "
+                f"inside_palm={metrics['inside_palm']} "
+                f"tip_center_ratio={metrics['tip_center_ratio']:.2f} "
+                f"tip_index_ratio={metrics['tip_index_ratio']:.2f} "
+                f"tip_mcp_ratio={metrics['tip_mcp_ratio']:.2f}"
+            )
+            self.last_thumb_debug_state = stable_state
+            self.last_thumb_debug_at = now
+
+    def thumb_rotation(self, lm):
+        metrics = self._thumb_open_close_metrics(lm)
 
         if self.prev_thumb_state:
-            candidate = 0 if dx < 0.02 else 1
-        elif dx > 0.06:
-            candidate = 1
+            candidate = 0 if (
+                not metrics["inside_palm"]
+                and metrics["tip_center_ratio"] > 0.86
+            ) else 1
         else:
-            candidate = 0
+            candidate = 1 if (
+                metrics["inside_palm"]
+                or metrics["tip_center_ratio"] < 0.68
+            ) else 0
 
-        return self._debounce_thumb_state(candidate, stable_frames=2)
+        stable_state = self._debounce_thumb_state(candidate, stable_frames=2)
+        self._log_thumb_detection(candidate, stable_state, metrics)
+        return stable_state
 
     def wrist_rotation(self, lm):
         wrist = lm[0]

@@ -5,6 +5,7 @@ try:
 except ImportError:
     MEDIAPIPE_AVAILABLE = False
     print("MediaPipe not available. OpenCV control will be disabled.")
+import math
 from time import monotonic
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtGui import QPixmap, QImage
@@ -31,6 +32,8 @@ class OpenCVController(QThread):
         self.min_emit_interval = 0.055
         self.emitted_once = False
         self.lost_frames = 0
+        self.last_thumb_debug_state = None
+        self.last_thumb_debug_at = 0.0
         if not MEDIAPIPE_AVAILABLE:
             return
 
@@ -98,18 +101,75 @@ class OpenCVController(QThread):
 
         return self._debounce_state(name, candidate, stable_frames=2)
 
-    def _thumb_rotate_state(self, lm):
+    def _landmark_distance(self, a, b):
+        return math.hypot(a.x - b.x, a.y - b.y)
+
+    def _point_inside_polygon(self, point, polygon):
+        x, y = point
+        inside = False
+        j = len(polygon) - 1
+        for i in range(len(polygon)):
+            xi, yi = polygon[i]
+            xj, yj = polygon[j]
+            intersects = ((yi > y) != (yj > y)) and (
+                x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi
+            )
+            if intersects:
+                inside = not inside
+            j = i
+        return inside
+
+    def _thumb_open_close_metrics(self, lm):
         thumb_tip = lm[4]
-        wrist = lm[0]
-        dx = thumb_tip.x - wrist.x
+        palm_points = [lm[index] for index in (0, 5, 9, 13, 17)]
+        palm_center_x = sum(point.x for point in palm_points) / len(palm_points)
+        palm_center_y = sum(point.y for point in palm_points) / len(palm_points)
+        palm_width = max(self._landmark_distance(lm[5], lm[17]), 1e-4)
+        palm_polygon = [(point.x, point.y) for point in palm_points]
+
+        return {
+            "inside_palm": int(self._point_inside_polygon((thumb_tip.x, thumb_tip.y), palm_polygon)),
+            "tip_center_ratio": math.hypot(
+                thumb_tip.x - palm_center_x,
+                thumb_tip.y - palm_center_y,
+            ) / palm_width,
+            "tip_index_ratio": self._landmark_distance(thumb_tip, lm[5]) / palm_width,
+            "tip_mcp_ratio": self._landmark_distance(thumb_tip, lm[2]) / palm_width,
+        }
+
+    def _log_thumb_detection(self, raw_state, stable_state, metrics):
+        now = monotonic()
+        changed = self.last_thumb_debug_state != stable_state
+        if changed or now - self.last_thumb_debug_at >= 1.0:
+            print(
+                "source=vision stage=mediapipe servo=thumb_rotate "
+                f"thumb_raw_state={raw_state} thumb_state={stable_state} "
+                f"inside_palm={metrics['inside_palm']} "
+                f"tip_center_ratio={metrics['tip_center_ratio']:.2f} "
+                f"tip_index_ratio={metrics['tip_index_ratio']:.2f} "
+                f"tip_mcp_ratio={metrics['tip_mcp_ratio']:.2f}"
+            )
+            self.last_thumb_debug_state = stable_state
+            self.last_thumb_debug_at = now
+
+    def _thumb_rotate_state(self, lm):
+        metrics = self._thumb_open_close_metrics(lm)
         current = self.last_states["thumb_rotate"]
 
         if current:
-            candidate = 0 if dx < 0.02 else 1
+            candidate = 0 if (
+                not metrics["inside_palm"]
+                and metrics["tip_center_ratio"] > 0.86
+            ) else 1
         else:
-            candidate = 1 if dx > 0.06 else 0
+            candidate = 1 if (
+                metrics["inside_palm"]
+                or metrics["tip_center_ratio"] < 0.68
+            ) else 0
 
-        return self._debounce_state("thumb_rotate", candidate, stable_frames=2)
+        stable_state = self._debounce_state("thumb_rotate", candidate, stable_frames=2)
+        self._log_thumb_detection(candidate, stable_state, metrics)
+        return stable_state
 
     def run(self):
         if not MEDIAPIPE_AVAILABLE or not self.camera_ready:
@@ -151,8 +211,14 @@ class OpenCVController(QThread):
                         else:
                             angle = 180 if states[name] else 0
                             overlay_parts.append(f"{name} state={states[name]} angle={angle}")
+                    thumb_state = states["thumb_rotate"]
+                    thumb_angle = 180 if thumb_state else 90
+                    mode_overlay = f"Vision active=1 thumb_state={thumb_state} thumb_rotate_angle={thumb_angle}"
                     overlay = " ".join(overlay_parts)
                 else:
+                    thumb_state = previous_states["thumb_rotate"]
+                    thumb_angle = 180 if thumb_state else 90
+                    mode_overlay = f"Vision active=0 thumb_state={thumb_state} thumb_rotate_angle={thumb_angle}"
                     overlay = f"NO HAND - holding last safe states {previous_states}"
                 cv2.putText(
                     frame,
@@ -165,10 +231,19 @@ class OpenCVController(QThread):
                 )
                 cv2.putText(
                     frame,
-                    overlay,
+                    mode_overlay,
                     (10, 62),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.48,
+                    (255, 220, 80) if tracking else (80, 160, 255),
+                    1,
+                )
+                cv2.putText(
+                    frame,
+                    overlay,
+                    (10, 88),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.44,
                     (255, 220, 80) if tracking else (80, 160, 255),
                     1,
                 )
